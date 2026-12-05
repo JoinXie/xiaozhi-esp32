@@ -1626,13 +1626,13 @@ jobs:
                       return HttpErrorZh(req, "错误：无法开始 OTA 写入，请重试");
                   }
 
-                  char buf[4096];
+                  std::vector<char> buf(4096);   // 4096 字节分块放堆上，规避 -Werror=frame-larger-than=1536
                   size_t received = 0;
                   bool ok = true;
                   bool magic_checked = false;
                   while (received < total) {
-                      size_t want = std::min<size_t>(sizeof(buf), total - received);
-                      int r = httpd_req_recv(req, buf, want);
+                      size_t want = std::min<size_t>(buf.size(), total - received);
+                      int r = httpd_req_recv(req, buf.data(), want);
                       if (r <= 0) {
                           if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
                           ok = false;
@@ -1647,7 +1647,7 @@ jobs:
                               break;
                           }
                       }
-                      if (esp_ota_write(ota, buf, got) != ESP_OK) {
+                      if (esp_ota_write(ota, buf.data(), got) != ESP_OK) {
                           ok = false;
                           break;
                       }
