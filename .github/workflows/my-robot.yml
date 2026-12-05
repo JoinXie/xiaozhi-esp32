@@ -45,6 +45,10 @@ jobs:
           #include "application.h"
           #include "display/lcd_display.h"
           #include "mcp_server.h"
+          #include "board.h"
+          #include "backlight.h"
+          #include "settings.h"
+          #include "codecs/no_audio_codec.h"
           #include <driver/ledc.h>
           #include <esp_heap_caps.h>
           #include <esp_http_server.h>
@@ -57,11 +61,53 @@ jobs:
           #include <freertos/task.h>
           #include <lvgl.h>
           #include <algorithm>
+          #include <atomic>
+          #include <cmath>
           #include <cstdio>
           #include <cstdlib>
           #include <cstring>
           #include <functional>
+          #include <mutex>
           #include <string>
+          #include <vector>
+
+          // 平滑感知音量单工编解码器：替换 NoAudioCodec 原生 (v/100)^2 过陡衰减
+          // gain = 0.14 + 1.21 * norm^1.15，1~100 档连续映射到 14%~135% 振幅
+          class CompanionAudioCodec : public NoAudioCodecSimplex {
+          public:
+              using NoAudioCodecSimplex::NoAudioCodecSimplex;
+
+          protected:
+              int Write(const int16_t* data, int samples) override {
+                  if (data == nullptr || samples <= 0 || tx_handle_ == nullptr) return 0;
+                  std::lock_guard<std::mutex> lock(data_if_mutex_);
+                  if (tx_buf_.size() < static_cast<size_t>(samples)) tx_buf_.resize(static_cast<size_t>(samples));
+
+                  int vol = output_volume_;
+                  if (vol <= 0) {
+                      std::fill(tx_buf_.begin(), tx_buf_.begin() + samples, 0);
+                  } else {
+                      vol = std::clamp(vol, 1, 100);
+                      float norm = static_cast<float>(vol) / 100.0f;
+                      float gain = 0.14f + 1.21f * std::pow(norm, 1.15f);
+                      int64_t gain_q16 = static_cast<int64_t>(gain * 65536.0f + 0.5f);
+                      for (int i = 0; i < samples; ++i) {
+                          int64_t s = (static_cast<int64_t>(data[i]) * gain_q16) >> 16;
+                          if (s > 32767) s = 32767;
+                          else if (s < -32768) s = -32768;
+                          tx_buf_[i] = static_cast<int32_t>(static_cast<uint32_t>(static_cast<int32_t>(s)) << 16);
+                      }
+                  }
+
+                  size_t bytes_written = 0;
+                  ESP_ERROR_CHECK(i2s_channel_write(tx_handle_, tx_buf_.data(), static_cast<size_t>(samples) * sizeof(int32_t),
+                                                    &bytes_written, portMAX_DELAY));
+                  return static_cast<int>(bytes_written / sizeof(int32_t));
+              }
+
+          private:
+              std::vector<int32_t> tx_buf_;
+          };
 
           class CompanionStudio {
           public:
@@ -117,6 +163,7 @@ jobs:
                   if (front_buf_) std::memset(front_buf_, 0, kFrameBytes);
 
                   ActivePtr() = this;
+                  InitScreenGuard();
                   InitServoPwm();
                   servo_queue_ = xQueueCreate(1, sizeof(ServoCommand));
                   xTaskCreate(&CompanionStudio::ServoWorkerTask, "comp_servo", 4096, this, 4, nullptr);
@@ -169,9 +216,93 @@ jobs:
                   if (!servo_queue_) return;
                   ServoCommand cmd{id, neck_deg, arm_deg};
                   xQueueOverwrite(servo_queue_, &cmd);
+                  WakeUpScreenNow();
+              }
+
+              // ===== 待机自动息屏守护 =====
+              static void WakeScreen() {
+                  auto* s = ActivePtr();
+                  if (s) s->WakeUpScreenNow();
+              }
+
+              // 按键 / 舵机动作 / 网页请求 / 退出待机时调用：清零空闲计时并立即恢复背光
+              void WakeUpScreenNow() {
+                  idle_secs_.store(0);
+                  if (screen_stage_.load() == 0) return;
+                  std::lock_guard<std::mutex> lk(screen_mtx_);
+                  if (screen_stage_.load() == 0) return;
+                  Backlight* bl = Board::GetInstance().GetBacklight();
+                  if (bl) bl->RestoreBrightness();
+                  screen_stage_.store(0);
+              }
+
+              void SetScreenSleepConfig(int sleep_sec, int floor_level) {
+                  sleep_sec = std::clamp(sleep_sec, 0, 3600);
+                  floor_level = std::clamp(floor_level, 0, 50);
+                  sleep_sec_.store(sleep_sec);
+                  sleep_floor_level_.store(floor_level);
+                  {
+                      Settings s("companion", true);
+                      s.SetInt("sleep_sec", sleep_sec);
+                      s.SetInt("sleep_floor", floor_level);
+                  }
+                  idle_secs_.store(0);
+                  WakeUpScreenNow();
               }
 
           private:
+              std::mutex screen_mtx_;
+              std::atomic<int> idle_secs_{0};
+              std::atomic<int> screen_stage_{0};       // 0=正常亮 1=15%微光提示 2=已息屏
+              std::atomic<int> sleep_sec_{60};         // 0=保持常亮
+              std::atomic<int> sleep_floor_level_{0};  // 0=全黑，10=10%微光防充电宝断电
+              esp_timer_handle_t screen_guard_timer_ = nullptr;
+
+              void InitScreenGuard() {
+                  {
+                      Settings s("companion", true);
+                      sleep_sec_.store(std::clamp(static_cast<int>(s.GetInt("sleep_sec", 60)), 0, 3600));
+                      sleep_floor_level_.store(std::clamp(static_cast<int>(s.GetInt("sleep_floor", 0)), 0, 50));
+                  }
+                  const esp_timer_create_args_t args = {
+                      .callback = [](void* arg) { static_cast<CompanionStudio*>(arg)->ScreenGuardTick(); },
+                      .arg = this,
+                      .dispatch_method = ESP_TIMER_TASK,
+                      .name = "comp_scr_guard",
+                      .skip_unhandled_events = true,
+                  };
+                  if (esp_timer_create(&args, &screen_guard_timer_) == ESP_OK) {
+                      esp_timer_start_periodic(screen_guard_timer_, 1000000);
+                  }
+              }
+
+              // 每 1 秒巡检一次设备状态
+              void ScreenGuardTick() {
+                  auto state = Application::GetInstance().GetDeviceState();
+                  int sleep_sec = sleep_sec_.load();
+                  if (state != kDeviceStateIdle || sleep_sec <= 0) {
+                      WakeUpScreenNow();
+                      return;
+                  }
+                  int idle = idle_secs_.load() + 1;
+                  if (idle > sleep_sec + 5) idle = sleep_sec + 5;
+                  idle_secs_.store(idle);
+                  int warn_at = std::max(1, sleep_sec - 15);
+
+                  std::lock_guard<std::mutex> lk(screen_mtx_);
+                  Backlight* bl = Board::GetInstance().GetBacklight();
+                  if (!bl) return;
+                  if (idle >= sleep_sec) {
+                      if (screen_stage_.load() != 2) {
+                          bl->SetBrightness(static_cast<uint8_t>(sleep_floor_level_.load()), false);
+                          screen_stage_.store(2);
+                      }
+                  } else if (idle >= warn_at && screen_stage_.load() == 0) {
+                      bl->SetBrightness(15, false);
+                      screen_stage_.store(1);
+                  }
+              }
+
               std::function<Display*()> display_getter_;
               Display* display_ = nullptr;
               SemaphoreHandle_t mutex_ = nullptr;
@@ -363,6 +494,7 @@ jobs:
                   if (!display_ && display_getter_) display_ = display_getter_();
                   if (!display_) return;
                   auto state = Application::GetInstance().GetDeviceState();
+                  if (state != kDeviceStateIdle && screen_stage_.load() != 0) WakeUpScreenNow();
                   bool active_state = (state == kDeviceStateIdle ||
                                        state == kDeviceStateListening ||
                                        state == kDeviceStateSpeaking);
@@ -719,6 +851,8 @@ jobs:
           .tab.on{background:#EC4899;color:#fff;border-color:#EC4899}
           .card{background:#fff;border-radius:18px;padding:14px;box-shadow:0 4px 14px rgba(0,0,0,.05);display:none}
           .card.on{display:block}
+          .card2{background:#fff;border-radius:18px;padding:14px;box-shadow:0 4px 14px rgba(0,0,0,.05);margin-top:12px}
+          .card2 h3{margin:0 0 4px;font-size:15px}
           canvas{width:240px;height:240px;border-radius:16px;border:3px solid #F9A8D4;display:block;margin:8px auto;background:#0B1020;touch-action:none}
           .btn{display:block;width:100%;padding:12px;border:none;border-radius:12px;background:linear-gradient(135deg,#EC4899,#8B5CF6);color:#fff;font-size:15px;font-weight:700;margin-top:10px;cursor:pointer}
           .btn.sec{background:#0EA5E9;margin-top:8px}.btn.ghost{background:#F1F5F9;color:#334155}
@@ -812,6 +946,22 @@ jobs:
             <input type="range" id="ns" min="65" max="205" value="135" style="width:100%" onchange="pose()" oninput="nv.innerText=this.value">
             <input type="range" id="as" min="45" max="225" value="135" style="width:100%" onchange="pose()" oninput="av.innerText=this.value">
             <button class="btn ghost" style="margin-top:14px" onclick="flipSwap()">🔄 若投图颜色偏色点此一键校准</button>
+          </div>
+          <div class="card2">
+            <h3>🔊 音量调节</h3>
+            <label>当前音量：<span id="vv">--</span></label>
+            <input type="range" id="vs" min="0" max="100" step="1" value="60" style="width:100%" oninput="vv.innerText=this.value" onchange="setVol(this.value)">
+          </div>
+          <div class="card2">
+            <h3>🌙 自动息屏</h3>
+            <label>当前设置：<span id="sst">--</span></label>
+            <div class="grid2">
+              <div class="chip" onclick="setSleep(30,0)">30秒全黑息屏</div>
+              <div class="chip" onclick="setSleep(60,0)">60秒全黑息屏（默认）</div>
+              <div class="chip" onclick="setSleep(180,0)">3分钟全黑息屏</div>
+              <div class="chip" onclick="setSleep(60,10)">60秒微光防充电宝断电（底亮度10%）</div>
+              <div class="chip" style="grid-column:1/3" onclick="setSleep(0,0)">保持屏幕常亮</div>
+            </div>
           </div>
           <div id="toast"></div>
           <script>
@@ -915,7 +1065,16 @@ jobs:
           cv2.onpointerdown=e=>{drawing=true;[lx,ly]=pt2(e);};
           cv2.onpointermove=e=>{if(!drawing)return;const [x,y]=pt2(e);cx2.strokeStyle=pCol;cx2.lineWidth=7;cx2.lineCap='round';cx2.beginPath();cx2.moveTo(lx,ly);cx2.lineTo(x,y);cx2.stroke();[lx,ly]=[x,y];};
           window.onpointerup=()=>{drawing=false;};
+          function showSys(j){
+            if(!j)return;
+            if(typeof j.vol==='number'){vs.value=j.vol;vv.innerText=j.vol;}
+            sst.innerText=j.sleep>0?((j.sleep%60===0?(j.sleep/60)+'分钟':j.sleep+'秒')+(j.floor>0?'后微光'+j.floor+'%':'后全黑息屏')):'保持屏幕常亮';
+          }
+          async function loadSys(){try{const r=await fetch('/api/sys');showSys(await r.json());}catch(e){}}
+          async function setVol(v){try{const r=await fetch('/api/sys?vol='+v,{method:'POST'});showSys(await r.json());tip('🔊 音量已调到 '+v);}catch(e){tip('音量设置失败');}}
+          async function setSleep(s,f){try{const r=await fetch('/api/sys?sleep='+s+'&floor='+f,{method:'POST'});showSys(await r.json());tip(s>0?'🌙 息屏设置已保存':'☀️ 已设为屏幕常亮');}catch(e){tip('设置失败');}}
           drawCard();
+          loadSys();
           </script></body></html>)HTML";
 
               static void ApplyByteOrder(uint8_t* buf, bool swap_bytes) {
@@ -928,11 +1087,13 @@ jobs:
               }
 
               static esp_err_t HttpIndexHandler(httpd_req_t* req) {
+                  WakeFromReq(req);
                   httpd_resp_set_type(req, "text/html; charset=utf-8");
                   return httpd_resp_send(req, kMobileHtml, HTTPD_RESP_USE_STRLEN);
               }
 
               static esp_err_t HttpAnimInitHandler(httpd_req_t* req) {
+                  WakeFromReq(req);
                   auto* self = static_cast<CompanionStudio*>(req->user_ctx);
                   char q[96] = {};
                   int count = 1, delay_ms = 200, lock_chat = 0;
@@ -953,6 +1114,7 @@ jobs:
               }
 
               static esp_err_t HttpFrameHandler(httpd_req_t* req) {
+                  WakeFromReq(req);
                   auto* self = static_cast<CompanionStudio*>(req->user_ctx);
                   if (!self->psram_frames_ || !self->front_buf_ || req->content_len != kFrameBytes) {
                       return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad size");
@@ -990,6 +1152,7 @@ jobs:
               }
 
               static esp_err_t HttpCfgHandler(httpd_req_t* req) {
+                  WakeFromReq(req);
                   auto* self = static_cast<CompanionStudio*>(req->user_ctx);
                   char q[96] = {};
                   if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
@@ -1025,6 +1188,7 @@ jobs:
               }
 
               static esp_err_t HttpServoHandler(httpd_req_t* req) {
+                  WakeFromReq(req);
                   auto* self = static_cast<CompanionStudio*>(req->user_ctx);
                   char q[96] = {};
                   if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
@@ -1039,6 +1203,51 @@ jobs:
                   return httpd_resp_send(req, "OK", 2);
               }
 
+              static void WakeFromReq(httpd_req_t* req) {
+                  auto* s = req ? static_cast<CompanionStudio*>(req->user_ctx) : nullptr;
+                  if (s) s->WakeUpScreenNow();
+              }
+
+              static esp_err_t SendSysState(httpd_req_t* req, CompanionStudio* self) {
+                  int vol = 0;
+                  AudioCodec* codec = Board::GetInstance().GetAudioCodec();
+                  if (codec) vol = codec->output_volume();
+                  int sleep_sec = self ? self->sleep_sec_.load() : 0;
+                  int floor_lv = self ? self->sleep_floor_level_.load() : 0;
+                  char buf[96];
+                  std::snprintf(buf, sizeof(buf), "{\"vol\":%d,\"sleep\":%d,\"floor\":%d}", vol, sleep_sec, floor_lv);
+                  httpd_resp_set_type(req, "application/json");
+                  return httpd_resp_send(req, buf, HTTPD_RESP_USE_STRLEN);
+              }
+
+              // GET /api/sys 查询；POST /api/sys?vol=0..100 / ?sleep=秒&floor=底亮度
+              static esp_err_t HttpSysHandler(httpd_req_t* req) {
+                  WakeFromReq(req);
+                  auto* self = static_cast<CompanionStudio*>(req->user_ctx);
+                  char q[96] = {};
+                  if (self && httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+                      char v[16] = {};
+                      if (httpd_query_key_value(q, "vol", v, sizeof(v)) == ESP_OK) {
+                          int vol = std::clamp(std::atoi(v), 0, 100);
+                          AudioCodec* codec = Board::GetInstance().GetAudioCodec();
+                          if (codec) codec->SetOutputVolume(vol);
+                      }
+                      int sleep_sec = self->sleep_sec_.load();
+                      int floor_lv = self->sleep_floor_level_.load();
+                      bool changed = false;
+                      if (httpd_query_key_value(q, "sleep", v, sizeof(v)) == ESP_OK) {
+                          sleep_sec = std::atoi(v);
+                          changed = true;
+                      }
+                      if (httpd_query_key_value(q, "floor", v, sizeof(v)) == ESP_OK) {
+                          floor_lv = std::atoi(v);
+                          changed = true;
+                      }
+                      if (changed) self->SetScreenSleepConfig(sleep_sec, floor_lv);
+                  }
+                  return SendSysState(req, self);
+              }
+
               void StartWebServer() {
                   if (httpd_) return;
                   httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
@@ -1051,11 +1260,15 @@ jobs:
                       const httpd_uri_t u_frm  = { "/api/frame",     HTTP_POST, &CompanionStudio::HttpFrameHandler,    this };
                       const httpd_uri_t u_cfg  = { "/api/cfg",       HTTP_POST, &CompanionStudio::HttpCfgHandler,      this };
                       const httpd_uri_t u_srv  = { "/api/servo",     HTTP_POST, &CompanionStudio::HttpServoHandler,    this };
+                      const httpd_uri_t u_sysg = { "/api/sys",       HTTP_GET,  &CompanionStudio::HttpSysHandler,      this };
+                      const httpd_uri_t u_sysp = { "/api/sys",       HTTP_POST, &CompanionStudio::HttpSysHandler,      this };
                       httpd_register_uri_handler(httpd_, &u_idx);
                       httpd_register_uri_handler(httpd_, &u_init);
                       httpd_register_uri_handler(httpd_, &u_frm);
                       httpd_register_uri_handler(httpd_, &u_cfg);
                       httpd_register_uri_handler(httpd_, &u_srv);
+                      httpd_register_uri_handler(httpd_, &u_sysg);
+                      httpd_register_uri_handler(httpd_, &u_sysp);
                   }
               }
 
@@ -1151,6 +1364,13 @@ jobs:
           if 'companion_studio.h' not in src:
               src = src.replace('#include "config.h"', '#include "config.h"\n#include "companion_studio.h"', 1)
           src = re.sub(r'(?:static\s+)?LampController\s+\w+\s*\([^;{}]*\)\s*;', '/* LampController disabled */', src)
+          if 'static NoAudioCodecSimplex audio_codec(' not in src:
+              raise SystemExit('ERROR: NoAudioCodecSimplex static instance not found in board source')
+          src = src.replace('static NoAudioCodecSimplex audio_codec(', 'static CompanionAudioCodec audio_codec(', 1)
+          _btn = 'boot_button_.OnClick([this]() {'
+          if _btn not in src:
+              raise SystemExit('ERROR: boot button OnClick not found in board source')
+          src = src.replace(_btn, _btn + '\n            CompanionStudio::WakeScreen();', 1)
           if can_subclass and 'new SpiLcdDisplay(' in src:
               src = src.replace('new SpiLcdDisplay(', 'new CompanionLcdDisplay(', 1)
           inj_stmt = 'static CompanionStudio companion_studio([this]() -> Display* { return this->GetDisplay(); });'
