@@ -375,7 +375,7 @@ jobs:
 
               static const lv_font_t* FindChineseFont(lv_obj_t* node) {
                   if (!node) return nullptr;
-                  const lv_font_t* f = lv_obj_get_style_text_font(node, 0);
+                  const lv_font_t* f = lv_obj_get_style_text_font(node, LV_PART_MAIN);
                   if (f && f->line_height >= 14) {
                       lv_font_glyph_dsc_t g = {};
                       if (lv_font_get_glyph_dsc(f, &g, 0x4F60, 0) && g.box_w > 0) return f;
@@ -1346,9 +1346,10 @@ jobs:
           public:
               using SpiLcdDisplay::SpiLcdDisplay;
 
-              void SetEmotion(const char* emotion) override {
-                  SpiLcdDisplay::SetEmotion(emotion);
+              bool SetEmotion(const char* emotion) override {
+                  bool ok = SpiLcdDisplay::SetEmotion(emotion);
                   CompanionStudio::NotifyEmotion(emotion);
+                  return ok;
               }
 
               void SetChatMessage(const char* role, const char* content) override {
