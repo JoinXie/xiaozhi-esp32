@@ -26,7 +26,7 @@ jobs:
           cmake_p = pathlib.Path('main/CMakeLists.txt')
           if cmake_p.exists():
               cm = cmake_p.read_text(encoding='utf-8')
-              for comp in ['esp_http_server', 'esp_netif', 'esp_timer']:
+              for comp in ['esp_http_server', 'esp_netif', 'esp_timer', 'nvs_flash', 'app_update']:
                   if not re.search(rf'\b{comp}\b', cm):
                       if re.search(r'\bPRIV_REQUIRES\b', cm):
                           cm = re.sub(r'\bPRIV_REQUIRES\b', f'PRIV_REQUIRES {comp}', cm, count=1)
@@ -38,6 +38,30 @@ jobs:
           for hp in pathlib.Path('main/display').rglob('*.h'):
               disp_headers += hp.read_text(encoding='utf-8', errors='ignore') + '\n'
           can_subclass = ('SetEmotion(const char*' in disp_headers and 'SetChatMessage(const char*' in disp_headers)
+
+          # 瞬时亮屏：原生 RestoreBrightness 走 5ms/步渐变（0->75 约 375ms），达不到 0.1s 要求。
+          # 改为在公开接口内部一步写入占空比；protected 成员仅在成员函数内使用，不越权访问私有成员。
+          bl_path = pathlib.Path('main/boards/common/backlight.cc')
+          bl_src = bl_path.read_text(encoding='utf-8')
+          bl_marker = 'void Backlight::RestoreBrightness() {'
+          bstart = bl_src.find(bl_marker)
+          if bstart < 0:
+              raise SystemExit('ERROR: Backlight::RestoreBrightness not found in backlight.cc')
+          bend = bl_src.find('\n}\n', bstart)
+          if bend < 0:
+              raise SystemExit('ERROR: Backlight::RestoreBrightness body end not found')
+          fast_restore = """void Backlight::RestoreBrightness() {
+              Settings settings("display");
+              int saved = settings.GetInt("brightness", 75);
+              if (saved <= 0) saved = 10;
+              if (saved > 100) saved = 100;
+              if (transition_timer_ != nullptr) esp_timer_stop(transition_timer_);
+              target_brightness_ = static_cast<uint8_t>(saved);
+              brightness_ = target_brightness_;
+              SetBrightnessImpl(brightness_);
+          }"""
+          bl_src = bl_src[:bstart] + fast_restore + bl_src[bend + 3:]
+          bl_path.write_text(bl_src, encoding='utf-8')
 
           bdir = pathlib.Path('main/boards/bread-compact-wifi-lcd')
           h_core = r'''#pragma once
@@ -55,6 +79,8 @@ jobs:
           #include <esp_log.h>
           #include <esp_netif.h>
           #include <esp_timer.h>
+          #include <esp_ota_ops.h>
+          #include <esp_system.h>
           #include <freertos/FreeRTOS.h>
           #include <freertos/queue.h>
           #include <freertos/semphr.h>
@@ -72,7 +98,9 @@ jobs:
           #include <vector>
 
           // 平滑感知音量单工编解码器：替换 NoAudioCodec 原生 (v/100)^2 过陡衰减
-          // gain = 0.14 + 1.21 * norm^1.15，1~100 档连续映射到 14%~135% 振幅
+          // gain = 0.14 + 1.21 * norm^1.15，1~100 档连续映射到 14%~135% 振幅，并对 16bit 样本做 ±32767 限幅
+          // 合规核查：AudioCodec 的 tx_handle_ / data_if_mutex_ 均为 protected（不是 private），子类可合法继承使用；
+          // 音量一律经公开接口 output_volume() 读取，绝不越权访问任何父类私有成员。
           class CompanionAudioCodec : public NoAudioCodecSimplex {
           public:
               using NoAudioCodecSimplex::NoAudioCodecSimplex;
@@ -83,7 +111,7 @@ jobs:
                   std::lock_guard<std::mutex> lock(data_if_mutex_);
                   if (tx_buf_.size() < static_cast<size_t>(samples)) tx_buf_.resize(static_cast<size_t>(samples));
 
-                  int vol = output_volume_;
+                  int vol = output_volume();
                   if (vol <= 0) {
                       std::fill(tx_buf_.begin(), tx_buf_.begin() + samples, 0);
                   } else {
@@ -130,13 +158,22 @@ jobs:
                   kSalute = 8,
                   kSleepyGoodnight = 9,
                   kStandCenter = 10,
-                  kCustomPose = 11,
+                  kCustomPose = 11,        // 自由姿势：完整保留原有 1~10 号动作与拖动功能
+                  kPlayCustomSlot = 12,    // 播放网页编排保存的 11~15 号自定义槽位
+                  kPlayPreview = 13,       // 试播当前编排（不写入闪存）
               };
 
               struct ServoCommand {
                   ActionId id;
                   int neck_deg;
                   int arm_deg;
+                  int slot_id;             // kPlayCustomSlot 时取 11~15
+              };
+
+              struct CustomStep {
+                  int neck_deg;
+                  int arm_deg;
+                  int duration_ms;
               };
 
               static CompanionStudio*& ActivePtr() {
@@ -164,6 +201,7 @@ jobs:
 
                   ActivePtr() = this;
                   InitScreenGuard();
+                  LoadAllCustomSlots();
                   InitServoPwm();
                   servo_queue_ = xQueueCreate(1, sizeof(ServoCommand));
                   xTaskCreate(&CompanionStudio::ServoWorkerTask, "comp_servo", 4096, this, 4, nullptr);
@@ -212,9 +250,9 @@ jobs:
                   }
               }
 
-              void SendServo(ActionId id, int neck_deg = 135, int arm_deg = 135) {
+              void SendServo(ActionId id, int neck_deg = 135, int arm_deg = 135, int slot_id = 0) {
                   if (!servo_queue_) return;
-                  ServoCommand cmd{id, neck_deg, arm_deg};
+                  ServoCommand cmd{id, neck_deg, arm_deg, slot_id};
                   xQueueOverwrite(servo_queue_, &cmd);
                   WakeUpScreenNow();
               }
@@ -334,6 +372,12 @@ jobs:
 
               int cur_neck_ = 135;
               int cur_arm_  = 135;
+
+              // 11~15 号自编动作：独立 NVS 命名空间 companion_seq 的内存镜像
+              std::mutex seq_mtx_;
+              std::string custom_slot_names_[5] = {};
+              std::vector<CustomStep> custom_slot_steps_[5] = {};
+              std::vector<CustomStep> preview_steps_;
 
               bool ui_inited_ = false;
               lv_obj_t* root_ = nullptr;
@@ -713,11 +757,14 @@ jobs:
                   return (pulse_us * 8192U) / 20000U;
               }
 
+              // 硬件定时器隔离：GPIO42 屏幕背光由 PwmBacklight 独占 LEDC_TIMER_0 / CHANNEL_0；
+              // GPIO17 颈部与 GPIO18 右臂严格使用独立低速 LEDC_TIMER_1 的 CHANNEL_2 / CHANNEL_3。
+              // 不显式写 intr_type：该字段在 ESP-IDF 6.1 已弃用，零初始化等价于 LEDC_INTR_DISABLE，避免 -Werror 告警。
               void InitServoPwm() {
                   ledc_timer_config_t tcfg = {};
                   tcfg.speed_mode = LEDC_LOW_SPEED_MODE;
                   tcfg.duty_resolution = LEDC_TIMER_13_BIT;
-                  tcfg.timer_num = LEDC_TIMER_2;
+                  tcfg.timer_num = LEDC_TIMER_1;
                   tcfg.freq_hz = 50;
                   tcfg.clk_cfg = LEDC_AUTO_CLK;
                   ESP_ERROR_CHECK(ledc_timer_config(&tcfg));
@@ -725,9 +772,8 @@ jobs:
                   ledc_channel_config_t ncfg = {};
                   ncfg.gpio_num = kNeckPin;
                   ncfg.speed_mode = LEDC_LOW_SPEED_MODE;
-                  ncfg.channel = LEDC_CHANNEL_4;
-                  ncfg.intr_type = LEDC_INTR_DISABLE;
-                  ncfg.timer_sel = LEDC_TIMER_2;
+                  ncfg.channel = LEDC_CHANNEL_2;
+                  ncfg.timer_sel = LEDC_TIMER_1;
                   ncfg.duty = AngleToDuty(135, 65, 205);
                   ncfg.hpoint = 0;
                   ESP_ERROR_CHECK(ledc_channel_config(&ncfg));
@@ -735,9 +781,8 @@ jobs:
                   ledc_channel_config_t acfg = {};
                   acfg.gpio_num = kArmPin;
                   acfg.speed_mode = LEDC_LOW_SPEED_MODE;
-                  acfg.channel = LEDC_CHANNEL_5;
-                  acfg.intr_type = LEDC_INTR_DISABLE;
-                  acfg.timer_sel = LEDC_TIMER_2;
+                  acfg.channel = LEDC_CHANNEL_3;
+                  acfg.timer_sel = LEDC_TIMER_1;
                   acfg.duty = AngleToDuty(135, 45, 225);
                   acfg.hpoint = 0;
                   ESP_ERROR_CHECK(ledc_channel_config(&acfg));
@@ -746,15 +791,15 @@ jobs:
               void WritePoseImmediate(int neck_deg, int arm_deg) {
                   cur_neck_ = std::clamp(neck_deg, 65, 205);
                   cur_arm_  = std::clamp(arm_deg,  45, 225);
-                  ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_4, AngleToDuty(cur_neck_, 65, 205));
-                  ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_4);
-                  ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_5, AngleToDuty(cur_arm_, 45, 225));
-                  ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_5);
+                  ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_2, AngleToDuty(cur_neck_, 65, 205));
+                  ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_2);
+                  ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_3, AngleToDuty(cur_arm_, 45, 225));
+                  ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_3);
               }
 
               void RelaxPwm() {
-                  ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_4, 0);
-                  ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_5, 0);
+                  ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_2, 0);
+                  ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_3, 0);
               }
 
               void GlideTo(int target_neck, int target_arm, int duration_ms) {
@@ -765,6 +810,126 @@ jobs:
                                          start_a + ((target_arm  - start_a) * i) / steps);
                       vTaskDelay(pdMS_TO_TICKS(20));
                   }
+              }
+
+              // ===== 11~15 号自编动作：独立命名空间 + 纯文本紧凑存储 =====
+              static constexpr int kCustomSlotMin = 11;
+              static constexpr int kCustomSlotMax = 15;
+              static constexpr int kCustomMaxSteps = 8;
+
+              static bool IsValidSlot(int slot) { return slot >= kCustomSlotMin && slot <= kCustomSlotMax; }
+              static int ClampSafeDeg(int deg) { return std::clamp(deg, 75, 195); }
+              static int ClampStepMs(int ms) { return std::clamp(ms, 150, 1200); }
+
+              static std::string SanitizeName(const std::string& raw) {
+                  std::string s;
+                  for (char c : raw) {
+                      if (c == '|' || c == ';' || c == ',' || c == '\r' || c == '\n' || c == '"' || c == '\\') continue;
+                      s.push_back(c);
+                      if (s.size() >= 24) break;
+                  }
+                  if (s.empty()) s = "自编动作";
+                  return s;
+              }
+
+              // 文本格式：名称|颈角,臂角,毫秒;颈角,臂角,毫秒;...（最多 8 步）
+              static std::vector<CustomStep> ParseSteps(const std::string& text, std::string* name_out) {
+                  std::vector<CustomStep> steps;
+                  size_t bar = text.find('|');
+                  std::string name = (bar == std::string::npos) ? "自编动作" : text.substr(0, bar);
+                  std::string body = (bar == std::string::npos) ? "" : text.substr(bar + 1);
+                  if (name_out) *name_out = SanitizeName(name);
+                  size_t pos = 0;
+                  while (pos < body.size() && static_cast<int>(steps.size()) < kCustomMaxSteps) {
+                      size_t semi = body.find(';', pos);
+                      size_t stop = (semi == std::string::npos) ? body.size() : semi;
+                      std::string seg = body.substr(pos, stop - pos);
+                      pos = (semi == std::string::npos) ? body.size() : semi + 1;
+                      if (seg.empty()) continue;
+                      size_t c1 = seg.find(',');
+                      size_t c2 = (c1 == std::string::npos) ? std::string::npos : seg.find(',', c1 + 1);
+                      if (c1 == std::string::npos || c2 == std::string::npos) continue;
+                      int a = std::atoi(seg.substr(0, c1).c_str());
+                      int b = std::atoi(seg.substr(c1 + 1, c2 - c1 - 1).c_str());
+                      int c = std::atoi(seg.substr(c2 + 1).c_str());
+                      steps.push_back(CustomStep{ClampSafeDeg(a), ClampSafeDeg(b), ClampStepMs(c)});
+                  }
+                  return steps;
+              }
+
+              static std::string SerializeSteps(const std::string& name, const std::vector<CustomStep>& steps) {
+                  std::string out = SanitizeName(name) + "|";
+                  char buf[32];
+                  for (size_t i = 0; i < steps.size() && static_cast<int>(i) < kCustomMaxSteps; ++i) {
+                      if (i) out += ";";
+                      std::snprintf(buf, sizeof(buf), "%d,%d,%d", steps[i].neck_deg, steps[i].arm_deg, steps[i].duration_ms);
+                      out += buf;
+                  }
+                  return out;
+              }
+
+              static std::string SlotKey(int slot) { return "slot_" + std::to_string(slot); }
+
+              void LoadAllCustomSlots() {
+                  Settings s("companion_seq", true);
+                  std::lock_guard<std::mutex> lk(seq_mtx_);
+                  for (int slot = kCustomSlotMin; slot <= kCustomSlotMax; ++slot) {
+                      int i = slot - kCustomSlotMin;
+                      std::string txt = s.GetString(SlotKey(slot), "");
+                      std::string name;
+                      auto steps = ParseSteps(txt, &name);
+                      if (!txt.empty()) {
+                          custom_slot_names_[i] = name;
+                          custom_slot_steps_[i] = steps;
+                      } else {
+                          custom_slot_names_[i].clear();
+                          custom_slot_steps_[i].clear();
+                      }
+                  }
+              }
+
+              bool SaveCustomSlotText(int slot, const std::string& raw) {
+                  if (!IsValidSlot(slot)) return false;
+                  std::string name;
+                  auto steps = ParseSteps(raw, &name);          // 后端二次强制 75~195 度安全限幅
+                  std::string stored = SerializeSteps(name, steps);
+                  {
+                      std::lock_guard<std::mutex> lk(seq_mtx_);
+                      int i = slot - kCustomSlotMin;
+                      custom_slot_names_[i] = name;
+                      custom_slot_steps_[i] = steps;
+                  }
+                  Settings s("companion_seq", true);           // 独立命名空间，永久写入 NVS
+                  s.SetString(SlotKey(slot), stored);
+                  return true;
+              }
+
+              void PreviewSteps(const std::vector<CustomStep>& steps) {
+                  {
+                      std::lock_guard<std::mutex> lk(seq_mtx_);
+                      preview_steps_ = steps;
+                  }
+                  SendServo(kPlayPreview, 135, 135, 0);
+              }
+
+              void PlaySteps(const std::vector<CustomStep>& steps) {
+                  if (steps.empty()) return;
+                  for (const auto& st : steps) {
+                      GlideTo(ClampSafeDeg(st.neck_deg), ClampSafeDeg(st.arm_deg), ClampStepMs(st.duration_ms));
+                  }
+                  GlideTo(135, 135, 300);        // 整套播完平滑归中至 135 度
+                  vTaskDelay(pdMS_TO_TICKS(200));
+                  RelaxPwm();                    // 自动释放占空比卸力
+              }
+
+              void PlayCustomSequence(int slot) {
+                  if (!IsValidSlot(slot)) return;
+                  std::vector<CustomStep> steps;
+                  {
+                      std::lock_guard<std::mutex> lk(seq_mtx_);
+                      steps = custom_slot_steps_[slot - kCustomSlotMin];   // 锁内拷贝，播放时不持锁
+                  }
+                  PlaySteps(steps);
               }
 
               void RunServoAction(const ServoCommand& cmd) {
@@ -809,8 +974,15 @@ jobs:
                           GlideTo(135, 135, 360); vTaskDelay(pdMS_TO_TICKS(200));
                           RelaxPwm(); break;
                       case kCustomPose:
-                          GlideTo(cmd.neck_deg, cmd.arm_deg, 420); vTaskDelay(pdMS_TO_TICKS(200));
+                          GlideTo(cmd.neck_deg, cmd.arm_deg, 300); vTaskDelay(pdMS_TO_TICKS(350));
                           RelaxPwm(); break;
+                      case kPlayCustomSlot:
+                          PlayCustomSequence(cmd.slot_id); break;
+                      case kPlayPreview: {
+                          std::vector<CustomStep> steps;
+                          { std::lock_guard<std::mutex> lk(seq_mtx_); steps = preview_steps_; }
+                          PlaySteps(steps); break;
+                      }
                   }
               }
 
@@ -825,6 +997,16 @@ jobs:
               }
 
               void TriggerNamedAction(const std::string& act) {
+                  // 语音联动：custom_11 / slot12 / 动作13 等说法直接点播网页自编槽位
+                  for (int slot = kCustomSlotMin; slot <= kCustomSlotMax; ++slot) {
+                      std::string ns = std::to_string(slot);
+                      if (act.find("custom_" + ns) != std::string::npos ||
+                          act.find("slot" + ns) != std::string::npos ||
+                          act.find("动作" + ns) != std::string::npos) {
+                          SendServo(kPlayCustomSlot, 135, 135, slot);
+                          return;
+                      }
+                  }
                   if (act.find("wave") != std::string::npos || act.find("招手") != std::string::npos || act.find("招呼") != std::string::npos) SendServo(kWaveHello);
                   else if (act.find("dance") != std::string::npos || act.find("舞") != std::string::npos) SendServo(kHappyDance);
                   else if (act.find("shy") != std::string::npos || act.find("peek") != std::string::npos || act.find("害羞") != std::string::npos || act.find("猫") != std::string::npos) SendServo(kShyPeekaboo);
@@ -861,9 +1043,10 @@ jobs:
           .chip{padding:9px 6px;border-radius:10px;border:1px solid #E2E8F0;background:#F8FAFC;font-size:13px;font-weight:600;text-align:center;cursor:pointer}
           textarea,input[type=text]{width:100%;border:2px solid #E2E8F0;border-radius:12px;padding:10px;font-size:15px;margin-top:6px}
           label{font-size:13px;font-weight:700;display:block;margin-top:10px}
+          select{width:100%;border:2px solid #E2E8F0;border-radius:12px;padding:10px;font-size:15px;margin-top:6px;background:#fff}
           #toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:#0F172A;color:#fff;padding:9px 18px;border-radius:99px;font-size:13px;display:none;z-index:99}
           </style></head><body>
-          <div class="hd"><h1>✨ 魔法屏幕与动作遥控台</h1><p>照片 · 动态GIF · 彩色留言卡 · 宝贝涂鸦 · 10动作遥控</p></div>
+          <div class="hd"><h1>✨ 魔法屏幕与动作遥控台</h1><p>照片 · 动态GIF · 彩色留言卡 · 宝贝涂鸦 · 15动作遥控 · 自编编排 · OTA升级</p></div>
           <div class="tabs">
             <div class="tab on" onclick="sw(0)">📸 照片/动图</div>
             <div class="tab" onclick="sw(1)">💌 留言海报</div>
@@ -929,7 +1112,7 @@ jobs:
               <div class="chip" style="background:#FACC15;color:#000" onclick="setCfg(-1,0xFACC15)">暖金</div>
               <div class="chip" style="background:#4ADE80;color:#000" onclick="setCfg(-1,0x4ADE80)">薄荷</div>
             </div>
-            <label>遥控机器人做 10 套动作：</label>
+            <label>遥控机器人做 15 套动作（含 11~15 号自编）：</label>
             <div class="grid2">
               <div class="chip" onclick="act('wave_hello')">👋 热情招手</div>
               <div class="chip" onclick="act('happy_dance')">💃 开心扭扭舞</div>
@@ -942,10 +1125,39 @@ jobs:
               <div class="chip" onclick="act('sleepy_goodnight')">😴 犯困晚安</div>
               <div class="chip" onclick="act('stand_center')">🎯 立正归中</div>
             </div>
+            <label>自定义动作槽位（11~15 号，网页编排保存后自动生成点播按钮）：</label>
+            <div class="grid5" id="slotBtns"></div>
             <label>自由拖动脖子 (<span id="nv">135</span>°) 与右手 (<span id="av">135</span>°)：</label>
             <input type="range" id="ns" min="65" max="205" value="135" style="width:100%" onchange="pose()" oninput="nv.innerText=this.value">
             <input type="range" id="as" min="45" max="225" value="135" style="width:100%" onchange="pose()" oninput="av.innerText=this.value">
             <button class="btn ghost" style="margin-top:14px" onclick="flipSwap()">🔄 若投图颜色偏色点此一键校准</button>
+          </div>
+          <div class="card2">
+            <h3>🛠️ 自定义舵机动作编排器（11~15 号槽位）</h3>
+            <label>颈部角度：<span id="cnv">135</span>°（安全范围 75~195）</label>
+            <input type="range" id="cns" min="75" max="195" value="135" style="width:100%" oninput="cnv.innerText=this.value;poseDebounced()">
+            <label>右臂角度：<span id="cav">135</span>°（安全范围 75~195）</label>
+            <input type="range" id="cas" min="75" max="195" value="135" style="width:100%" oninput="cav.innerText=this.value;poseDebounced()">
+            <label>单步耗时：<span id="cmv">300</span> 毫秒（150~1200）</label>
+            <input type="range" id="cms" min="150" max="1200" step="50" value="300" style="width:100%" oninput="cmv.innerText=this.value">
+            <div class="grid2">
+              <button class="btn sec" onclick="addFrame()">➕ 添加当前姿势为关键帧</button>
+              <button class="btn ghost" onclick="clearSeq()">🧹 清空重编</button>
+            </div>
+            <button class="btn" onclick="previewSeq()">▶️ 试播当前编排</button>
+            <label>已添加关键帧（最多 8 步）：</label>
+            <div id="frameList" style="font-size:13px;line-height:1.9;color:#475569"></div>
+            <label>保存到槽位：</label>
+            <select id="slotSel">
+              <option value="11">11 号</option>
+              <option value="12">12 号</option>
+              <option value="13">13 号</option>
+              <option value="14">14 号</option>
+              <option value="15">15 号</option>
+            </select>
+            <label>动作中文名称：</label>
+            <input type="text" id="seqName" maxlength="12" value="宝贝专属动作">
+            <button class="btn sec" onclick="saveSeq()">💾 保存到机器人（永久写入闪存）</button>
           </div>
           <div class="card2">
             <h3>🔊 音量调节</h3>
@@ -962,6 +1174,17 @@ jobs:
               <div class="chip" onclick="setSleep(60,10)">60秒微光防充电宝断电（底亮度10%）</div>
               <div class="chip" style="grid-column:1/3" onclick="setSleep(0,0)">保持屏幕常亮</div>
             </div>
+          </div>
+          <div class="card2">
+            <h3>📡 手机网页无线隔空升级（OTA）</h3>
+            <p style="font-size:12px;color:#64748B;margin:4px 0">请选择构建产物里的<b>独立主程序升级包 app-only.bin</b>；十几 MB 的合并底包(merged-binary.bin)会被直接拒绝。</p>
+            <input type="file" id="fota" accept=".bin,application/octet-stream">
+            <div style="background:#E2E8F0;border-radius:99px;height:14px;overflow:hidden;margin-top:10px">
+              <div id="otaBar" style="height:100%;width:0%;background:linear-gradient(90deg,#EC4899,#8B5CF6);transition:width .15s"></div>
+            </div>
+            <label>上传进度：<span id="otaPct">0</span>%</label>
+            <button class="btn" onclick="doOta()">🚀 开始无线升级（校验通过后 1 秒自动重启）</button>
+            <div id="otaMsg" style="font-size:13px;margin-top:8px;color:#0F172A"></div>
           </div>
           <div id="toast"></div>
           <script>
@@ -1073,8 +1296,67 @@ jobs:
           async function loadSys(){try{const r=await fetch('/api/sys');showSys(await r.json());}catch(e){}}
           async function setVol(v){try{const r=await fetch('/api/sys?vol='+v,{method:'POST'});showSys(await r.json());tip('🔊 音量已调到 '+v);}catch(e){tip('音量设置失败');}}
           async function setSleep(s,f){try{const r=await fetch('/api/sys?sleep='+s+'&floor='+f,{method:'POST'});showSys(await r.json());tip(s>0?'🌙 息屏设置已保存':'☀️ 已设为屏幕常亮');}catch(e){tip('设置失败');}}
+          let seq=[],poseTimer=null;
+          function poseDebounced(){
+            clearTimeout(poseTimer);
+            poseTimer=setTimeout(()=>{fetch('/api/servo?neck='+cns.value+'&arm='+cas.value,{method:'POST'});},200);
+          }
+          function addFrame(){
+            if(seq.length>=8){tip('最多只能编排 8 个关键帧哦');return;}
+            seq.push([parseInt(cns.value),parseInt(cas.value),parseInt(cms.value)]);
+            renderSeq();tip('已添加第 '+seq.length+' 帧');
+          }
+          function clearSeq(){seq=[];renderSeq();tip('已清空，可重新编排');}
+          function renderSeq(){
+            document.getElementById('frameList').innerHTML=seq.length?
+              seq.map((s,i)=>((i+1)+'. 颈'+s[0]+'° / 臂'+s[1]+'° / '+s[2]+'ms')).join('<br>'):'（暂无关键帧）';
+          }
+          function seqText(){return document.getElementById('seqName').value+'|'+seq.map(s=>s.join(',')).join(';');}
+          async function previewSeq(){
+            if(!seq.length){tip('请先添加关键帧');return;}
+            try{const r=await fetch('/api/seq_preview',{method:'POST',body:seqText()});tip(await r.text());}
+            catch(e){tip('试播请求失败');}
+          }
+          async function saveSeq(){
+            if(!seq.length){tip('请先添加关键帧');return;}
+            const slot=document.getElementById('slotSel').value;
+            try{const r=await fetch('/api/seq_save?slot='+slot,{method:'POST',body:seqText()});tip(await r.text());loadSlots();}
+            catch(e){tip('保存失败');}
+          }
+          function playSlot(s){fetch('/api/servo?slot='+s,{method:'POST'});tip('▶️ 正在播放 '+s+' 号自编动作');}
+          async function loadSlots(){
+            try{
+              const r=await fetch('/api/seq_list');const names={};
+              (await r.text()).split('|').forEach(p=>{const i=p.indexOf('=');if(i>0)names[p.slice(0,i)]=p.slice(i+1);});
+              const box=document.getElementById('slotBtns');box.innerHTML='';
+              for(let s=11;s<=15;s++){
+                const d=document.createElement('div');d.className='chip';
+                d.onclick=()=>playSlot(s);
+                d.innerText=s+'号'+(names[String(s)]?'·'+names[String(s)]:'·空');
+                box.appendChild(d);
+              }
+            }catch(e){}
+          }
+          function otaMsg(t,c){const e=document.getElementById('otaMsg');e.innerText=t;e.style.color=c||'#0F172A';}
+          function doOta(){
+            const f=document.getElementById('fota').files[0];
+            if(!f){otaMsg('请先选择独立主程序升级包 .bin','#DC2626');return;}
+            if(f.size>12*1024*1024){otaMsg('⚠️ 所选文件 '+Math.round(f.size/1048576)+'MB，疑似十几MB的合并底包；请选择独立主程序包','#DC2626');return;}
+            otaMsg('正在上传并写入闪存，请勿断电…','#0F172A');
+            const xhr=new XMLHttpRequest();
+            xhr.open('POST','/api/ota',true);
+            xhr.setRequestHeader('Content-Type','application/octet-stream');
+            xhr.upload.onprogress=e=>{
+              if(e.lengthComputable){const p=Math.round(e.loaded*100/e.total);document.getElementById('otaBar').style.width=p+'%';document.getElementById('otaPct').innerText=p;}
+            };
+            xhr.onload=()=>{otaMsg(xhr.responseText||('升级结束('+xhr.status+')'),xhr.status===200?'#059669':'#DC2626');};
+            xhr.onerror=()=>{otaMsg('网络中断，升级未完成','#DC2626');};
+            xhr.send(f);
+          }
           drawCard();
           loadSys();
+          loadSlots();
+          renderSeq();
           </script></body></html>)HTML";
 
               static void ApplyByteOrder(uint8_t* buf, bool swap_bytes) {
@@ -1192,8 +1474,11 @@ jobs:
                   auto* self = static_cast<CompanionStudio*>(req->user_ctx);
                   char q[96] = {};
                   if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
-                      char v1[32] = {}, v2[16] = {};
-                      if (httpd_query_key_value(q, "act", v1, sizeof(v1)) == ESP_OK) {
+                      char v1[32] = {}, v2[16] = {}, v3[16] = {};
+                      if (httpd_query_key_value(q, "slot", v3, sizeof(v3)) == ESP_OK) {
+                          int slot = std::clamp(std::atoi(v3), kCustomSlotMin, kCustomSlotMax);
+                          self->SendServo(kPlayCustomSlot, 135, 135, slot);
+                      } else if (httpd_query_key_value(q, "act", v1, sizeof(v1)) == ESP_OK) {
                           self->TriggerNamedAction(v1);
                       } else if (httpd_query_key_value(q, "neck", v1, sizeof(v1)) == ESP_OK &&
                                  httpd_query_key_value(q, "arm", v2, sizeof(v2)) == ESP_OK) {
@@ -1248,11 +1533,162 @@ jobs:
                   return SendSysState(req, self);
               }
 
+              static esp_err_t HttpErrorZh(httpd_req_t* req, const char* msg) {
+                  httpd_resp_set_status(req, "400 Bad Request");
+                  httpd_resp_set_type(req, "text/plain; charset=utf-8");
+                  return httpd_resp_send(req, msg, HTTPD_RESP_USE_STRLEN);
+              }
+
+              static bool ReadBodyAll(httpd_req_t* req, std::string& out) {
+                  size_t total = req->content_len;
+                  if (total == 0 || total > 2048) return false;
+                  out.assign(total, '\0');
+                  size_t received = 0;
+                  while (received < total) {
+                      int r = httpd_req_recv(req, &out[received], total - received);
+                      if (r <= 0) {
+                          if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+                          return false;
+                      }
+                      received += static_cast<size_t>(r);
+                  }
+                  return true;
+              }
+
+              // POST /api/seq_save?slot=11..15，body = 名称|颈角,臂角,毫秒;...
+              static esp_err_t HttpSeqSaveHandler(httpd_req_t* req) {
+                  WakeFromReq(req);
+                  auto* self = static_cast<CompanionStudio*>(req->user_ctx);
+                  char q[48] = {};
+                  int slot = 0;
+                  if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+                      char v[16] = {};
+                      if (httpd_query_key_value(q, "slot", v, sizeof(v)) == ESP_OK) slot = std::atoi(v);
+                  }
+                  if (!IsValidSlot(slot)) return HttpErrorZh(req, "错误：槽位必须是 11 至 15 号");
+                  std::string body;
+                  if (!ReadBodyAll(req, body)) return HttpErrorZh(req, "错误：编排数据为空或过长");
+                  if (!self->SaveCustomSlotText(slot, body)) return HttpErrorZh(req, "错误：写入闪存失败");
+                  httpd_resp_set_type(req, "text/plain; charset=utf-8");
+                  return httpd_resp_send(req, "已保存到该槽位，永久写入闪存", HTTPD_RESP_USE_STRLEN);
+              }
+
+              // GET /api/seq_list -> 11=名称|12=名称|...，供网页动态生成 11~15 号点播按钮
+              static esp_err_t HttpSeqListHandler(httpd_req_t* req) {
+                  WakeFromReq(req);
+                  auto* self = static_cast<CompanionStudio*>(req->user_ctx);
+                  std::string out;
+                  for (int slot = kCustomSlotMin; slot <= kCustomSlotMax; ++slot) {
+                      std::string name;
+                      { std::lock_guard<std::mutex> lk(self->seq_mtx_); name = self->custom_slot_names_[slot - kCustomSlotMin]; }
+                      for (char& c : name) {
+                          if (c == '|' || c == '=' || c == '\r' || c == '\n' || c == '"') c = ' ';
+                      }
+                      if (slot > kCustomSlotMin) out += "|";
+                      out += std::to_string(slot) + "=" + name;
+                  }
+                  httpd_resp_set_type(req, "text/plain; charset=utf-8");
+                  return httpd_resp_send(req, out.c_str(), HTTPD_RESP_USE_STRLEN);
+              }
+
+              // POST /api/seq_preview，试播当前编排（不写 NVS）
+              static esp_err_t HttpSeqPreviewHandler(httpd_req_t* req) {
+                  WakeFromReq(req);
+                  auto* self = static_cast<CompanionStudio*>(req->user_ctx);
+                  std::string body;
+                  if (!ReadBodyAll(req, body)) return HttpErrorZh(req, "错误：编排数据为空或过长");
+                  std::string name;
+                  auto steps = ParseSteps(body, &name);
+                  if (steps.empty()) return HttpErrorZh(req, "错误：没有有效关键帧，角度需在 75~195 度之间");
+                  self->PreviewSteps(steps);
+                  httpd_resp_set_type(req, "text/plain; charset=utf-8");
+                  return httpd_resp_send(req, "正在试播当前编排，播完自动归中卸力", HTTPD_RESP_USE_STRLEN);
+              }
+
+              // POST /api/ota：4096 字节分块流式写入下一升级分区，含防变砖校验
+              static esp_err_t HttpOtaHandler(httpd_req_t* req) {
+                  WakeFromReq(req);
+                  auto* self = static_cast<CompanionStudio*>(req->user_ctx);
+                  const size_t total = req->content_len;
+                  const esp_partition_t* part = esp_ota_get_next_update_partition(nullptr);
+                  if (part == nullptr) return HttpErrorZh(req, "错误：找不到可用升级分区，请检查分区表");
+                  if (total == 0 || total > part->size) {
+                      return HttpErrorZh(req, "错误：文件为空或超过升级分区容量。请选择独立主程序升级包(app-only .bin)，不要选择十几MB的合并底包(merged-binary.bin)");
+                  }
+
+                  // 写闪存前双舵机卸力静音，避免 OTA 期间抖动与噪声
+                  self->RelaxPwm();
+                  AudioCodec* codec = Board::GetInstance().GetAudioCodec();
+                  if (codec) codec->SetOutputVolume(0);
+
+                  esp_ota_handle_t ota = 0;
+                  if (esp_ota_begin(part, total, &ota) != ESP_OK) {
+                      return HttpErrorZh(req, "错误：无法开始 OTA 写入，请重试");
+                  }
+
+                  char buf[4096];
+                  size_t received = 0;
+                  bool ok = true;
+                  bool magic_checked = false;
+                  while (received < total) {
+                      size_t want = std::min<size_t>(sizeof(buf), total - received);
+                      int r = httpd_req_recv(req, buf, want);
+                      if (r <= 0) {
+                          if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+                          ok = false;
+                          break;
+                      }
+                      size_t got = static_cast<size_t>(r);
+                      if (!magic_checked) {
+                          magic_checked = true;
+                          // 乐鑫应用程序镜像魔数特征字节 0xE9（ESP_IMAGE_HEADER_MAGIC）
+                          if (static_cast<uint8_t>(buf[0]) != 0xE9) {
+                              ok = false;
+                              break;
+                          }
+                      }
+                      if (esp_ota_write(ota, buf, got) != ESP_OK) {
+                          ok = false;
+                          break;
+                      }
+                      received += got;
+                  }
+
+                  if (!ok || received != total) {
+                      esp_ota_abort(ota);
+                      return HttpErrorZh(req, "错误：首包不是乐鑫应用镜像(魔数 0xE9)或传输中断，已放弃升级；请确认选择的是独立主程序包而非合并底包");
+                  }
+                  if (esp_ota_end(ota) != ESP_OK) {
+                      return HttpErrorZh(req, "错误：固件镜像校验未通过，已放弃升级，当前固件不受影响");
+                  }
+                  if (esp_ota_set_boot_partition(part) != ESP_OK) {
+                      return HttpErrorZh(req, "错误：切换启动分区失败，已放弃升级");
+                  }
+
+                  httpd_resp_set_type(req, "text/plain; charset=utf-8");
+                  esp_err_t sent = httpd_resp_send(req, "升级成功！镜像校验通过，机器人将在 1 秒后自动重启", HTTPD_RESP_USE_STRLEN);
+                  const esp_timer_create_args_t restart_args = {
+                      .callback = [](void*) { esp_restart(); },
+                      .arg = nullptr,
+                      .dispatch_method = ESP_TIMER_TASK,
+                      .name = "comp_ota_reboot",
+                      .skip_unhandled_events = true,
+                  };
+                  esp_timer_handle_t restart_timer = nullptr;
+                  if (esp_timer_create(&restart_args, &restart_timer) == ESP_OK) {
+                      esp_timer_start_once(restart_timer, 1000000);
+                  } else {
+                      vTaskDelay(pdMS_TO_TICKS(1000));
+                      esp_restart();
+                  }
+                  return sent;
+              }
+
               void StartWebServer() {
                   if (httpd_) return;
                   httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-                  cfg.stack_size = 8192;
-                  cfg.max_uri_handlers = 10;
+                  cfg.stack_size = 10240;
+                  cfg.max_uri_handlers = 12;
                   cfg.lru_purge_enable = true;
                   if (httpd_start(&httpd_, &cfg) == ESP_OK) {
                       const httpd_uri_t u_idx  = { "/",              HTTP_GET,  &CompanionStudio::HttpIndexHandler,    this };
@@ -1262,6 +1698,10 @@ jobs:
                       const httpd_uri_t u_srv  = { "/api/servo",     HTTP_POST, &CompanionStudio::HttpServoHandler,    this };
                       const httpd_uri_t u_sysg = { "/api/sys",       HTTP_GET,  &CompanionStudio::HttpSysHandler,      this };
                       const httpd_uri_t u_sysp = { "/api/sys",       HTTP_POST, &CompanionStudio::HttpSysHandler,      this };
+                  const httpd_uri_t u_sqsv = { "/api/seq_save",   HTTP_POST, &CompanionStudio::HttpSeqSaveHandler,   this };
+                  const httpd_uri_t u_sqls = { "/api/seq_list",   HTTP_GET,  &CompanionStudio::HttpSeqListHandler,   this };
+                  const httpd_uri_t u_sqpv = { "/api/seq_preview",HTTP_POST, &CompanionStudio::HttpSeqPreviewHandler,this };
+                  const httpd_uri_t u_ota  = { "/api/ota",        HTTP_POST, &CompanionStudio::HttpOtaHandler,       this };
                       httpd_register_uri_handler(httpd_, &u_idx);
                       httpd_register_uri_handler(httpd_, &u_init);
                       httpd_register_uri_handler(httpd_, &u_frm);
@@ -1269,6 +1709,10 @@ jobs:
                       httpd_register_uri_handler(httpd_, &u_srv);
                       httpd_register_uri_handler(httpd_, &u_sysg);
                       httpd_register_uri_handler(httpd_, &u_sysp);
+                  httpd_register_uri_handler(httpd_, &u_sqsv);
+                  httpd_register_uri_handler(httpd_, &u_sqls);
+                  httpd_register_uri_handler(httpd_, &u_sqpv);
+                  httpd_register_uri_handler(httpd_, &u_ota);
                   }
               }
 
@@ -1279,10 +1723,21 @@ jobs:
                       "控制陪伴机器人做肢体动作。在向小朋友打招呼、道别、夸奖庆祝、害羞、找人、说晚安、摇头、敬礼、举手、跳舞，或小朋友要求动一动时主动调用。"
                       "参数 action 可选值: wave_hello(热情招手), happy_dance(开心扭扭舞), shy_peekaboo(害羞躲猫猫), "
                       "look_around(左右张望找人), raise_hand(举手抢答), cheer_celebrate(欢呼庆祝), "
-                      "shake_head(摇头), salute(敬礼), sleepy_goodnight(犯困晚安), stand_center(立正归中)。",
-                      PropertyList({ Property("action", kPropertyTypeString) }),
+                      "shake_head(摇头), salute(敬礼), sleepy_goodnight(犯困晚安), stand_center(立正归中), "
+                      "custom_11~custom_15(手机网页遥控台自编并保存到闪存的 11~15 号自定义槽位动作)。"
+                      "参数 slot 取值 0~15：填 11~15 可直接点播对应自定义槽位（0 表示不使用，动作编号上限已由 10 扩展到 15）；"
+                      "语音说「做动作11」「播放自编动作12」同样可触发 11~15 号自编动作。",
+                      PropertyList({
+                          Property("action", kPropertyTypeString),
+                          Property("slot", kPropertyTypeInteger, 0, 0, 15)
+                      }),
                       [this](const PropertyList& props) -> ReturnValue {
-                          TriggerNamedAction(props["action"].value<std::string>());
+                          int slot = props["slot"].value<int>();
+                          if (slot >= kCustomSlotMin && slot <= kCustomSlotMax) {
+                              SendServo(kPlayCustomSlot, 135, 135, slot);
+                          } else {
+                              TriggerNamedAction(props["action"].value<std::string>());
+                          }
                           return true;
                       }
                   );
@@ -1414,10 +1869,17 @@ jobs:
               (cd build && esptool.py --chip esp32s3 merge_bin -o ../out_firmware/merged-binary.bin @flash_args)
             fi
           fi
+          APP_BIN=$(find build -maxdepth 1 -type f -name "*.bin" ! -name "merged-binary.bin" | head -n 1 || true)
+          if [ -n "$APP_BIN" ]; then
+            cp "$APP_BIN" out_firmware/app-only.bin
+            echo "OTA app-only package: $APP_BIN"
+          fi
           ls -lh out_firmware/merged-binary.bin
 
       - name: Upload Ready-to-Flash Firmware
         uses: actions/upload-artifact@v4
         with:
           name: xiaozhi-magic-screen-and-servos
-          path: out_firmware/merged-binary.bin
+          path: |
+            out_firmware/merged-binary.bin
+            out_firmware/app-only.bin
