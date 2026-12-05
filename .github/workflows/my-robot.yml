@@ -1,0 +1,371 @@
+name: Build My Companion Robot
+
+on:
+  push:
+    paths:
+      - '.github/workflows/my-robot.yml'
+      - 'main/boards/bread-compact-wifi-lcd/**'
+  workflow_dispatch:
+
+jobs:
+  build-servo-firmware:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Inject 10-action servo controller (IO17 Neck + IO18 Right Arm)
+        shell: python3 {0}
+        run: |
+          import pathlib, re
+          
+          bdir = pathlib.Path('main/boards/bread-compact-wifi-lcd')
+          h_code = r'''#pragma once
+          
+          #include "mcp_server.h"
+          #include <driver/ledc.h>
+          #include <esp_log.h>
+          #include <freertos/FreeRTOS.h>
+          #include <freertos/task.h>
+          #include <freertos/queue.h>
+          #include <algorithm>
+          #include <cmath>
+          #include <string>
+          
+          class CompanionServos {
+          public:
+              static constexpr gpio_num_t kNeckPin = GPIO_NUM_17; // 下排第7列：脖子左右转 (135度为正中)
+              static constexpr gpio_num_t kArmPin  = GPIO_NUM_18; // 下排第8列：右手上下摆 (135度为正中)
+          
+              enum ActionId : int {
+                  kBootCenter = 0,
+                  kWaveHello = 1,
+                  kHappyDance = 2,
+                  kShyPeekaboo = 3,
+                  kLookAround = 4,
+                  kRaiseHand = 5,
+                  kCheerCelebrate = 6,
+                  kShakeHead = 7,
+                  kSalute = 8,
+                  kSleepyGoodnight = 9,
+                  kStandCenter = 10,
+                  kCustomPose = 11,
+              };
+          
+              struct Command {
+                  ActionId id;
+                  int neck_deg;
+                  int arm_deg;
+              };
+          
+              CompanionServos() {
+                  InitPwm();
+                  cmd_queue_ = xQueueCreate(1, sizeof(Command));
+                  xTaskCreate(&CompanionServos::WorkerTask, "comp_servo", 4096, this, 4, &task_handle_);
+                  RegisterTools();
+                  SendCommand(kBootCenter, 135, 135);
+              }
+          
+          private:
+              QueueHandle_t cmd_queue_ = nullptr;
+              TaskHandle_t task_handle_ = nullptr;
+              int cur_neck_ = 135;
+              int cur_arm_  = 135;
+          
+              static uint32_t AngleToDuty(int deg, int min_d, int max_d) {
+                  int clamped = std::clamp(deg, min_d, max_d);
+                  // GeekServo 270 deg: 500us (0 deg) .. 1500us (135 deg center) .. 2500us (270 deg)
+                  uint32_t pulse_us = static_cast<uint32_t>(500 + (clamped * 2000) / 270);
+                  return (pulse_us * 8192U) / 20000U;
+              }
+          
+              void InitPwm() {
+                  ledc_timer_config_t tcfg = {};
+                  tcfg.speed_mode = LEDC_LOW_SPEED_MODE;
+                  tcfg.duty_resolution = LEDC_TIMER_13_BIT;
+                  tcfg.timer_num = LEDC_TIMER_2; // 避开背光使用的 TIMER_0
+                  tcfg.freq_hz = 50;
+                  tcfg.clk_cfg = LEDC_AUTO_CLK;
+                  ESP_ERROR_CHECK(ledc_timer_config(&tcfg));
+          
+                  ledc_channel_config_t ncfg = {};
+                  ncfg.gpio_num = kNeckPin;
+                  ncfg.speed_mode = LEDC_LOW_SPEED_MODE;
+                  ncfg.channel = LEDC_CHANNEL_4;
+                  ncfg.intr_type = LEDC_INTR_DISABLE;
+                  ncfg.timer_sel = LEDC_TIMER_2;
+                  ncfg.duty = AngleToDuty(135, 65, 205);
+                  ncfg.hpoint = 0;
+                  ESP_ERROR_CHECK(ledc_channel_config(&ncfg));
+          
+                  ledc_channel_config_t acfg = {};
+                  acfg.gpio_num = kArmPin;
+                  acfg.speed_mode = LEDC_LOW_SPEED_MODE;
+                  acfg.channel = LEDC_CHANNEL_5;
+                  acfg.intr_type = LEDC_INTR_DISABLE;
+                  acfg.timer_sel = LEDC_TIMER_2;
+                  acfg.duty = AngleToDuty(135, 45, 225);
+                  acfg.hpoint = 0;
+                  ESP_ERROR_CHECK(ledc_channel_config(&acfg));
+              }
+          
+              void WritePoseImmediate(int neck_deg, int arm_deg) {
+                  cur_neck_ = std::clamp(neck_deg, 65, 205);
+                  cur_arm_  = std::clamp(arm_deg,  45, 225);
+                  ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_4, AngleToDuty(cur_neck_, 65, 205));
+                  ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_4);
+                  ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_5, AngleToDuty(cur_arm_, 45, 225));
+                  ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_5);
+              }
+          
+              void RelaxPwm() {
+                  // 动作结束后释放PWM脉冲，彻底消除舵机待机微弱电流声并省电
+                  ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_4, 0);
+                  ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_5, 0);
+              }
+          
+              void GlideTo(int target_neck, int target_arm, int duration_ms) {
+                  int steps = std::max(1, duration_ms / 20);
+                  int start_n = cur_neck_;
+                  int start_a = cur_arm_;
+                  for (int i = 1; i <= steps; ++i) {
+                      int n = start_n + ((target_neck - start_n) * i) / steps;
+                      int a = start_a + ((target_arm  - start_a) * i) / steps;
+                      WritePoseImmediate(n, a);
+                      vTaskDelay(pdMS_TO_TICKS(20));
+                  }
+              }
+          
+              void RunAction(const Command& cmd) {
+                  switch (cmd.id) {
+                      case kBootCenter:
+                          vTaskDelay(pdMS_TO_TICKS(600));
+                          WritePoseImmediate(135, 135);
+                          vTaskDelay(pdMS_TO_TICKS(300));
+                          // 开机轻晃一下头和手表示舵机自检通过，随后稳稳停在135度正中间！
+                          GlideTo(118, 160, 260);
+                          GlideTo(152, 110, 320);
+                          GlideTo(135, 135, 280);
+                          vTaskDelay(pdMS_TO_TICKS(200));
+                          RelaxPwm();
+                          break;
+          
+                      case kWaveHello: // 1. 热情招手
+                          GlideTo(122, 195, 320);
+                          for (int i = 0; i < 4; ++i) {
+                              GlideTo(122, 155, 180);
+                              GlideTo(128, 200, 180);
+                          }
+                          GlideTo(135, 135, 360);
+                          RelaxPwm();
+                          break;
+          
+                      case kHappyDance: // 2. 开心扭扭舞
+                          for (int i = 0; i < 3; ++i) {
+                              GlideTo(100, 195, 260);
+                              GlideTo(170, 90,  260);
+                          }
+                          GlideTo(115, 185, 220);
+                          GlideTo(155, 185, 220);
+                          GlideTo(135, 135, 320);
+                          RelaxPwm();
+                          break;
+          
+                      case kShyPeekaboo: // 3. 害羞躲猫猫
+                          GlideTo(185, 205, 550);
+                          vTaskDelay(pdMS_TO_TICKS(700));
+                          GlideTo(145, 175, 420); // 偷偷瞄一眼
+                          vTaskDelay(pdMS_TO_TICKS(350));
+                          GlideTo(135, 135, 450);
+                          RelaxPwm();
+                          break;
+          
+                      case kLookAround: // 4. 左右张望找宝贝
+                          GlideTo(90,  135, 480);
+                          vTaskDelay(pdMS_TO_TICKS(450));
+                          GlideTo(180, 145, 650);
+                          vTaskDelay(pdMS_TO_TICKS(450));
+                          GlideTo(135, 135, 420);
+                          RelaxPwm();
+                          break;
+          
+                      case kRaiseHand: // 5. 举手抢答
+                          GlideTo(135, 210, 260);
+                          vTaskDelay(pdMS_TO_TICKS(2200));
+                          GlideTo(135, 135, 400);
+                          RelaxPwm();
+                          break;
+          
+                      case kCheerCelebrate: // 6. 欢呼庆祝棒棒哒
+                          for (int i = 0; i < 3; ++i) {
+                              GlideTo(118, 210, 220);
+                              GlideTo(152, 145, 220);
+                          }
+                          GlideTo(135, 135, 320);
+                          RelaxPwm();
+                          break;
+          
+                      case kShakeHead: // 7. 摇头说不
+                          for (int i = 0; i < 3; ++i) {
+                              GlideTo(102, 135, 190);
+                              GlideTo(168, 135, 190);
+                          }
+                          GlideTo(135, 135, 220);
+                          RelaxPwm();
+                          break;
+          
+                      case kSalute: // 8. 小兵敬礼
+                          GlideTo(135, 190, 240);
+                          vTaskDelay(pdMS_TO_TICKS(1300));
+                          GlideTo(135, 135, 300);
+                          RelaxPwm();
+                          break;
+          
+                      case kSleepyGoodnight: // 9. 犯困晚安
+                          GlideTo(158, 80, 1100);
+                          vTaskDelay(pdMS_TO_TICKS(800));
+                          RelaxPwm();
+                          break;
+          
+                      case kStandCenter: // 10. 立正归中 (135度对位标准)
+                          GlideTo(135, 135, 360);
+                          vTaskDelay(pdMS_TO_TICKS(200));
+                          RelaxPwm();
+                          break;
+          
+                      case kCustomPose:
+                          GlideTo(cmd.neck_deg, cmd.arm_deg, 420);
+                          vTaskDelay(pdMS_TO_TICKS(200));
+                          RelaxPwm();
+                          break;
+                  }
+              }
+          
+              static void WorkerTask(void* arg) {
+                  auto* self = static_cast<CompanionServos*>(arg);
+                  Command cmd = {};
+                  while (true) {
+                      if (xQueueReceive(self->cmd_queue_, &cmd, portMAX_DELAY) == pdPASS) {
+                          self->RunAction(cmd);
+                      }
+                  }
+              }
+          
+              void SendCommand(ActionId id, int neck_deg = 135, int arm_deg = 135) {
+                  if (!cmd_queue_) return;
+                  Command cmd{id, neck_deg, arm_deg};
+                  xQueueOverwrite(cmd_queue_, &cmd);
+              }
+          
+              void RegisterTools() {
+                  auto& mcp = McpServer::GetInstance();
+                  mcp.AddTool(
+                      "self.robot.perform_action",
+                      "控制陪伴机器人做肢体动作。在向小朋友打招呼、道别、夸奖庆祝、害羞、找人、说晚安、摇头、敬礼、举手、跳舞，或小朋友要求动一动时主动调用。"
+                      "参数 action 可选值: wave_hello(热情招手), happy_dance(开心扭扭舞), shy_peekaboo(害羞躲猫猫), "
+                      "look_around(左右张望找人), raise_hand(举手抢答), cheer_celebrate(欢呼庆祝), "
+                      "shake_head(摇头), salute(敬礼), sleepy_goodnight(犯困晚安), stand_center(立正归中)。",
+                      PropertyList({
+                          Property("action", kPropertyTypeString)
+                      }),
+                      [this](const PropertyList& props) -> ReturnValue {
+                          std::string act = props["action"].value<std::string>();
+                          if (act.find("wave") != std::string::npos || act.find("招手") != std::string::npos || act.find("招呼") != std::string::npos) {
+                              SendCommand(kWaveHello);
+                          } else if (act.find("dance") != std::string::npos || act.find("舞") != std::string::npos) {
+                              SendCommand(kHappyDance);
+                          } else if (act.find("shy") != std::string::npos || act.find("peek") != std::string::npos || act.find("害羞") != std::string::npos || act.find("猫") != std::string::npos) {
+                              SendCommand(kShyPeekaboo);
+                          } else if (act.find("look") != std::string::npos || act.find("张望") != std::string::npos || act.find("找") != std::string::npos) {
+                              SendCommand(kLookAround);
+                          } else if (act.find("raise") != std::string::npos || act.find("举手") != std::string::npos) {
+                              SendCommand(kRaiseHand);
+                          } else if (act.find("cheer") != std::string::npos || act.find("celebrate") != std::string::npos || act.find("欢呼") != std::string::npos || act.find("棒") != std::string::npos) {
+                              SendCommand(kCheerCelebrate);
+                          } else if (act.find("shake") != std::string::npos || act.find("摇头") != std::string::npos) {
+                              SendCommand(kShakeHead);
+                          } else if (act.find("salute") != std::string::npos || act.find("敬礼") != std::string::npos) {
+                              SendCommand(kSalute);
+                          } else if (act.find("sleep") != std::string::npos || act.find("night") != std::string::npos || act.find("晚安") != std::string::npos || act.find("困") != std::string::npos) {
+                              SendCommand(kSleepyGoodnight);
+                          } else {
+                              SendCommand(kStandCenter);
+                          }
+                          return true;
+                      }
+                  );
+          
+                  mcp.AddTool(
+                      "self.robot.set_pose",
+                      "自由设置机器人脖子左右角度(neck_angle: 65到205，135为正中)和右手上下角度(arm_angle: 45到225，135为正中)。",
+                      PropertyList({
+                          Property("neck_angle", kPropertyTypeInteger, 65, 205),
+                          Property("arm_angle", kPropertyTypeInteger, 45, 225)
+                      }),
+                      [this](const PropertyList& props) -> ReturnValue {
+                          int n = props["neck_angle"].value<int>();
+                          int a = props["arm_angle"].value<int>();
+                          SendCommand(kCustomPose, n, a);
+                          return true;
+                      }
+                  );
+              }
+          };
+          '''
+          (bdir / 'companion_servos.h').write_text(h_code, encoding='utf-8')
+          
+          cc_path = bdir / 'compact_wifi_board_lcd.cc'
+          src = cc_path.read_text(encoding='utf-8')
+          if 'companion_servos.h' not in src:
+              src = src.replace('#include "config.h"', '#include "config.h"\n#include "companion_servos.h"', 1)
+          src = re.sub(r'^([^\n]*LampController[^\n]*)$', r'// \1', src, flags=re.MULTILINE)
+          if 'InitializeTools()' in src:
+              src = re.sub(r'(void\s+InitializeTools\s*\(\s*\)\s*\{)', r'\1\n        static CompanionServos companion_servos;', src, count=1)
+          else:
+              src = re.sub(r'(CompactWifiBoardLCD\s*\([^)]*\)[^{]*\{)', r'\1\n        static CompanionServos companion_servos;', src, count=1)
+          cc_path.write_text(src, encoding='utf-8')
+          print('Successfully injected 10-action CompanionServos!')
+
+      - name: Build 240x240 LCD + 10-Action Servo Firmware
+        shell: bash
+        run: |
+          git config --global --add safe.directory '*'
+          . /opt/esp/idf/export.sh
+          HELP_OUT=$(python3 scripts/build.py --help 2>&1 || true)
+          ARGS="bread-compact-wifi-lcd"
+          if echo "$HELP_OUT" | grep -q -- "--name"; then
+            ARGS="$ARGS --name bread-compact-wifi-lcd"
+          fi
+          if echo "$HELP_OUT" | grep -q -- "--language"; then
+            ARGS="$ARGS --language zh-CN"
+          fi
+          if echo "$HELP_OUT" | grep -q -- "--zip"; then
+            ARGS="$ARGS --zip"
+          fi
+          echo "Running: python3 scripts/build.py $ARGS"
+          python3 scripts/build.py $ARGS
+
+          mkdir -p out_firmware
+          FOUND_BIN=$(find build releases -name "merged-binary.bin" 2>/dev/null | head -n 1 || true)
+          if [ -n "$FOUND_BIN" ]; then
+            cp "$FOUND_BIN" out_firmware/merged-binary.bin
+          else
+            FOUND_ZIP=$(find build releases -name "*bread-compact-wifi-lcd*.zip" 2>/dev/null | head -n 1 || true)
+            if [ -n "$FOUND_ZIP" ]; then
+              unzip -o "$FOUND_ZIP" -d /tmp/uzip
+              cp /tmp/uzip/merged-binary.bin out_firmware/merged-binary.bin
+            else
+              (cd build && esptool.py --chip esp32s3 merge_bin -o ../out_firmware/merged-binary.bin @flash_args)
+            fi
+          fi
+          ls -lh out_firmware/merged-binary.bin
+
+      - name: Upload Ready-to-Flash Firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaozhi-10-actions-firmware
+          path: out_firmware/merged-binary.bin
