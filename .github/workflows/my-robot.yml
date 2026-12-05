@@ -18,29 +18,60 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Inject 10-action servo controller (IO17 Neck + IO18 Right Arm)
+      - name: Inject Living Big-Eye Screen + Mobile Web Studio + 10-Action Servos
         shell: python3 {0}
         run: |
           import pathlib, re
-          
+
+          cmake_p = pathlib.Path('main/CMakeLists.txt')
+          if cmake_p.exists():
+              cm = cmake_p.read_text(encoding='utf-8')
+              for comp in ['esp_http_server', 'esp_netif', 'esp_timer']:
+                  if not re.search(rf'\b{comp}\b', cm):
+                      if re.search(r'\bPRIV_REQUIRES\b', cm):
+                          cm = re.sub(r'\bPRIV_REQUIRES\b', f'PRIV_REQUIRES {comp}', cm, count=1)
+                      elif re.search(r'\bREQUIRES\b', cm):
+                          cm = re.sub(r'\bREQUIRES\b', f'REQUIRES {comp}', cm, count=1)
+              cmake_p.write_text(cm, encoding='utf-8')
+
+          disp_headers = ''
+          for hp in pathlib.Path('main/display').rglob('*.h'):
+              disp_headers += hp.read_text(encoding='utf-8', errors='ignore') + '\n'
+          can_subclass = ('SetEmotion(const char*' in disp_headers and 'SetChatMessage(const char*' in disp_headers)
+
           bdir = pathlib.Path('main/boards/bread-compact-wifi-lcd')
-          h_code = r'''#pragma once
-          
+          h_core = r'''#pragma once
+
+          #include "application.h"
+          #include "display/lcd_display.h"
           #include "mcp_server.h"
           #include <driver/ledc.h>
+          #include <esp_heap_caps.h>
+          #include <esp_http_server.h>
           #include <esp_log.h>
+          #include <esp_netif.h>
+          #include <esp_timer.h>
           #include <freertos/FreeRTOS.h>
-          #include <freertos/task.h>
           #include <freertos/queue.h>
+          #include <freertos/semphr.h>
+          #include <freertos/task.h>
+          #include <lvgl.h>
           #include <algorithm>
-          #include <cmath>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <cstring>
+          #include <functional>
           #include <string>
-          
-          class CompanionServos {
+
+          class CompanionStudio {
           public:
-              static constexpr gpio_num_t kNeckPin = GPIO_NUM_17; // 下排第7列：脖子左右转 (135度为正中)
-              static constexpr gpio_num_t kArmPin  = GPIO_NUM_18; // 下排第8列：右手上下摆 (135度为正中)
-          
+              static constexpr gpio_num_t kNeckPin = GPIO_NUM_17;
+              static constexpr gpio_num_t kArmPin  = GPIO_NUM_18;
+              static constexpr int kWidth = 240;
+              static constexpr int kHeight = 240;
+              static constexpr size_t kFrameBytes = kWidth * kHeight * 2;
+              static constexpr int kMaxFrames = 10;
+
               enum ActionId : int {
                   kBootCenter = 0,
                   kWaveHello = 1,
@@ -55,43 +86,510 @@ jobs:
                   kStandCenter = 10,
                   kCustomPose = 11,
               };
-          
-              struct Command {
+
+              struct ServoCommand {
                   ActionId id;
                   int neck_deg;
                   int arm_deg;
               };
-          
-              CompanionServos() {
-                  InitPwm();
-                  cmd_queue_ = xQueueCreate(1, sizeof(Command));
-                  xTaskCreate(&CompanionServos::WorkerTask, "comp_servo", 4096, this, 4, &task_handle_);
-                  RegisterTools();
-                  SendCommand(kBootCenter, 135, 135);
+
+              static CompanionStudio*& ActivePtr() {
+                  static CompanionStudio* p = nullptr;
+                  return p;
               }
-          
+
+              static void NotifyEmotion(const char* emotion) {
+                  auto* s = ActivePtr();
+                  if (s && emotion) s->SetEmotionStr(emotion);
+              }
+
+              static void NotifyChat(const char* role, const char* content) {
+                  auto* s = ActivePtr();
+                  if (s && content) s->SetSubtitleStr(role ? role : "", content);
+              }
+
+              explicit CompanionStudio(std::function<Display*()> disp_fn) : display_getter_(std::move(disp_fn)) {
+                  mutex_ = xSemaphoreCreateMutex();
+                  psram_frames_ = static_cast<uint8_t*>(
+                      heap_caps_malloc(kMaxFrames * kFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                  front_buf_ = static_cast<uint8_t*>(
+                      heap_caps_malloc(kFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                  if (front_buf_) std::memset(front_buf_, 0, kFrameBytes);
+
+                  ActivePtr() = this;
+                  InitServoPwm();
+                  servo_queue_ = xQueueCreate(1, sizeof(ServoCommand));
+                  xTaskCreate(&CompanionStudio::ServoWorkerTask, "comp_servo", 4096, this, 4, nullptr);
+                  xTaskCreate(&CompanionStudio::UiWorkerTask, "comp_ui", 6144, this, 3, nullptr);
+                  RegisterMcpTools();
+                  SendServo(kBootCenter, 135, 135);
+              }
+
+              void SetEmotionStr(const char* emo) {
+                  if (mutex_ && xSemaphoreTake(mutex_, pdMS_TO_TICKS(20)) == pdPASS) {
+                      emotion_ = emo;
+                      xSemaphoreGive(mutex_);
+                  }
+              }
+
+              void SetSubtitleStr(const char* role, const char* text) {
+                  if (mutex_ && text[0] != '\0' && xSemaphoreTake(mutex_, pdMS_TO_TICKS(20)) == pdPASS) {
+                      subtitle_ = (std::strcmp(role, "user") == 0) ? (std::string("宝贝: ") + text) : std::string(text);
+                      subtitle_dirty_ = true;
+                      last_subtitle_us_ = esp_timer_get_time();
+                      xSemaphoreGive(mutex_);
+                  }
+              }
+
+              std::string GetLocalUrl() const {
+                  esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+                  if (netif) {
+                      esp_netif_ip_info_t ip_info = {};
+                      if (esp_netif_get_ip_info(netif, &ip_info) == ESP_OK && ip_info.ip.addr != 0) {
+                          char buf[48];
+                          std::snprintf(buf, sizeof(buf), "http://%d.%d.%d.%d", IP2STR(&ip_info.ip));
+                          return std::string(buf);
+                      }
+                  }
+                  return "";
+              }
+
+              void ShowUrlBanner() {
+                  std::string url = GetLocalUrl();
+                  if (url.empty()) url = "请先连好家里WiFi再查网址";
+                  if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(30)) == pdPASS) {
+                      subtitle_ = "手机浏览器打开: " + url;
+                      subtitle_dirty_ = true;
+                      pin_banner_until_us_ = esp_timer_get_time() + 25000000LL;
+                      xSemaphoreGive(mutex_);
+                  }
+              }
+
+              void SendServo(ActionId id, int neck_deg = 135, int arm_deg = 135) {
+                  if (!servo_queue_) return;
+                  ServoCommand cmd{id, neck_deg, arm_deg};
+                  xQueueOverwrite(servo_queue_, &cmd);
+              }
+
           private:
-              QueueHandle_t cmd_queue_ = nullptr;
-              TaskHandle_t task_handle_ = nullptr;
+              std::function<Display*()> display_getter_;
+              Display* display_ = nullptr;
+              SemaphoreHandle_t mutex_ = nullptr;
+              QueueHandle_t servo_queue_ = nullptr;
+              httpd_handle_t httpd_ = nullptr;
+
+              uint8_t* psram_frames_ = nullptr;
+              uint8_t* front_buf_ = nullptr;
+              int custom_frame_count_ = 0;
+              int custom_frame_idx_ = 0;
+              int custom_frame_delay_ms_ = 200;
+              int64_t last_frame_step_us_ = 0;
+              bool has_custom_media_ = false;
+              bool lock_custom_in_chat_ = false;
+              bool swap_rgb_bytes_ = false;
+              bool frame_dirty_ = false;
+              bool showing_custom_ = false;
+              bool dsc_toggle_ = false;
+              bool shown_boot_url_ = false;
+
+              int chat_skin_ = 0;
+              uint32_t eye_hex_ = 0x38BDF8;
+
+              std::string emotion_ = "neutral";
+              std::string subtitle_;
+              bool subtitle_dirty_ = false;
+              int64_t last_subtitle_us_ = 0;
+              int64_t pin_banner_until_us_ = 0;
+
               int cur_neck_ = 135;
               int cur_arm_  = 135;
-          
+
+              bool ui_inited_ = false;
+              lv_obj_t* root_ = nullptr;
+              lv_obj_t* custom_img_ = nullptr;
+              lv_obj_t* stage_ = nullptr;
+              lv_obj_t* eye_l_ = nullptr;
+              lv_obj_t* eye_r_ = nullptr;
+              lv_obj_t* spk_l1_ = nullptr;
+              lv_obj_t* spk_l2_ = nullptr;
+              lv_obj_t* spk_r1_ = nullptr;
+              lv_obj_t* spk_r2_ = nullptr;
+              lv_obj_t* blush_l_ = nullptr;
+              lv_obj_t* blush_r_ = nullptr;
+              lv_obj_t* mouth_ = nullptr;
+              lv_obj_t* eq_bars_[11] = {};
+              lv_obj_t* sub_box_ = nullptr;
+              lv_obj_t* sub_lbl_ = nullptr;
+
+          #if LVGL_VERSION_MAJOR >= 9
+              lv_image_dsc_t img_dsc_a_ = {};
+              lv_image_dsc_t img_dsc_b_ = {};
+          #else
+              lv_img_dsc_t img_dsc_a_ = {};
+              lv_img_dsc_t img_dsc_b_ = {};
+          #endif
+
+              static void SetObjVisible(lv_obj_t* obj, bool vis) {
+                  if (!obj) return;
+                  if (vis) {
+          #if LVGL_VERSION_MAJOR >= 9
+                      lv_obj_remove_flag(obj, LV_OBJ_FLAG_HIDDEN);
+          #else
+                      lv_obj_clear_flag(obj, LV_OBJ_FLAG_HIDDEN);
+          #endif
+                  } else {
+                      lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+                  }
+              }
+
+              static const lv_font_t* FindChineseFont(lv_obj_t* node) {
+                  if (!node) return nullptr;
+                  const lv_font_t* f = lv_obj_get_style_text_font(node, 0);
+                  if (f && f->line_height >= 14) {
+                      lv_font_glyph_dsc_t g = {};
+                      if (lv_font_get_glyph_dsc(f, &g, 0x4F60, 0) && g.box_w > 0) return f;
+                  }
+          #if LVGL_VERSION_MAJOR >= 9
+                  uint32_t cnt = lv_obj_get_child_count(node);
+          #else
+                  uint32_t cnt = lv_obj_get_child_cnt(node);
+          #endif
+                  for (uint32_t i = 0; i < cnt; ++i) {
+                      const lv_font_t* sub = FindChineseFont(lv_obj_get_child(node, static_cast<int32_t>(i)));
+                      if (sub) return sub;
+                  }
+                  return nullptr;
+              }
+
+              static lv_obj_t* MakeRect(lv_obj_t* parent, int x, int y, int w, int h, uint32_t hex, int radius, lv_opa_t opa = LV_OPA_COVER) {
+                  lv_obj_t* o = lv_obj_create(parent);
+                  lv_obj_set_pos(o, x, y);
+                  lv_obj_set_size(o, w, h);
+                  lv_obj_set_style_bg_color(o, lv_color_hex(hex), 0);
+                  lv_obj_set_style_bg_opa(o, opa, 0);
+                  lv_obj_set_style_border_width(o, 0, 0);
+                  lv_obj_set_style_radius(o, radius, 0);
+                  lv_obj_set_style_pad_all(o, 0, 0);
+                  lv_obj_set_scrollbar_mode(o, LV_SCROLLBAR_MODE_OFF);
+                  return o;
+              }
+
+              void InitUiLocked() {
+                  if (ui_inited_ || !display_) return;
+          #if LVGL_VERSION_MAJOR >= 9
+                  lv_obj_t* scr = lv_screen_active();
+          #else
+                  lv_obj_t* scr = lv_scr_act();
+          #endif
+                  if (!scr) return;
+                  const lv_font_t* cn_font = FindChineseFont(scr);
+
+                  root_ = MakeRect(scr, 0, 0, kWidth, kHeight, 0x0B1020, 0);
+
+                  if (front_buf_) {
+          #if LVGL_VERSION_MAJOR >= 9
+                      img_dsc_a_.header.magic = LV_IMAGE_HEADER_MAGIC;
+                      img_dsc_a_.header.cf = LV_COLOR_FORMAT_RGB565;
+                      img_dsc_a_.header.w = kWidth;
+                      img_dsc_a_.header.h = kHeight;
+                      img_dsc_a_.header.stride = kWidth * 2;
+                      img_dsc_a_.data_size = kFrameBytes;
+                      img_dsc_a_.data = front_buf_;
+                      img_dsc_b_ = img_dsc_a_;
+                      custom_img_ = lv_image_create(root_);
+                      lv_obj_set_pos(custom_img_, 0, 0);
+                      lv_obj_set_size(custom_img_, kWidth, kHeight);
+                      lv_image_set_src(custom_img_, &img_dsc_a_);
+          #else
+                      img_dsc_a_.header.cf = LV_IMG_CF_TRUE_COLOR;
+                      img_dsc_a_.header.w = kWidth;
+                      img_dsc_a_.header.h = kHeight;
+                      img_dsc_a_.data_size = kFrameBytes;
+                      img_dsc_a_.data = front_buf_;
+                      img_dsc_b_ = img_dsc_a_;
+                      custom_img_ = lv_img_create(root_);
+                      lv_obj_set_pos(custom_img_, 0, 0);
+                      lv_obj_set_size(custom_img_, kWidth, kHeight);
+                      lv_img_set_src(custom_img_, &img_dsc_a_);
+          #endif
+                      SetObjVisible(custom_img_, false);
+                  }
+
+                  stage_ = MakeRect(root_, 0, 0, kWidth, kHeight, 0x0B1020, 0);
+
+                  eye_l_ = MakeRect(stage_, 32, 40, 68, 84, eye_hex_, 26);
+                  eye_r_ = MakeRect(stage_, 140, 40, 68, 84, eye_hex_, 26);
+                  lv_obj_set_style_shadow_width(eye_l_, 18, 0);
+                  lv_obj_set_style_shadow_color(eye_l_, lv_color_hex(eye_hex_), 0);
+                  lv_obj_set_style_shadow_opa(eye_l_, LV_OPA_60, 0);
+                  lv_obj_set_style_shadow_width(eye_r_, 18, 0);
+                  lv_obj_set_style_shadow_color(eye_r_, lv_color_hex(eye_hex_), 0);
+                  lv_obj_set_style_shadow_opa(eye_r_, LV_OPA_60, 0);
+
+                  spk_l1_ = MakeRect(eye_l_, 12, 12, 18, 18, 0xFFFFFF, 9);
+                  spk_l2_ = MakeRect(eye_l_, 42, 48, 9,  9,  0xE0F2FE, 5);
+                  spk_r1_ = MakeRect(eye_r_, 12, 12, 18, 18, 0xFFFFFF, 9);
+                  spk_r2_ = MakeRect(eye_r_, 42, 48, 9,  9,  0xE0F2FE, 5);
+
+                  blush_l_ = MakeRect(stage_, 16, 128, 34, 15, 0xFF6B9E, 8, LV_OPA_60);
+                  blush_r_ = MakeRect(stage_, 190, 128, 34, 15, 0xFF6B9E, 8, LV_OPA_60);
+
+                  mouth_ = MakeRect(stage_, 104, 140, 32, 10, 0xFF85A2, 8);
+
+                  static const uint32_t kBarColors[11] = {
+                      0xFF6B9E, 0xFB923C, 0xFACC15, 0x4ADE80, 0x2DD4BF,
+                      0x38BDF8, 0x818CF8, 0xC084FC, 0xF472B6, 0x34D399, 0xFBBF24
+                  };
+                  for (int i = 0; i < 11; ++i) {
+                      eq_bars_[i] = MakeRect(stage_, 22 + i * 18, 145, 12, 10, kBarColors[i], 6);
+                      SetObjVisible(eq_bars_[i], false);
+                  }
+
+                  sub_box_ = MakeRect(root_, 6, 182, 228, 52, 0x1E293B, 14, LV_OPA_80);
+                  sub_lbl_ = lv_label_create(sub_box_);
+                  lv_obj_set_pos(sub_lbl_, 8, 5);
+                  lv_obj_set_size(sub_lbl_, 212, 42);
+                  lv_obj_set_style_text_color(sub_lbl_, lv_color_hex(0xFFFFFF), 0);
+                  lv_obj_set_style_text_align(sub_lbl_, LV_TEXT_ALIGN_CENTER, 0);
+                  lv_label_set_long_mode(sub_lbl_, LV_LABEL_LONG_WRAP);
+                  if (cn_font) lv_obj_set_style_text_font(sub_lbl_, cn_font, 0);
+                  lv_label_set_text(sub_lbl_, "");
+                  SetObjVisible(sub_box_, false);
+
+                  ui_inited_ = true;
+              }
+
+              void UpdateUiTick() {
+                  if (!display_ && display_getter_) display_ = display_getter_();
+                  if (!display_) return;
+                  auto state = Application::GetInstance().GetDeviceState();
+                  bool active_state = (state == kDeviceStateIdle ||
+                                       state == kDeviceStateListening ||
+                                       state == kDeviceStateSpeaking);
+
+                  if (active_state && !httpd_) StartWebServer();
+                  if (active_state && !shown_boot_url_) {
+                      std::string u = GetLocalUrl();
+                      if (!u.empty()) {
+                          shown_boot_url_ = true;
+                          if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(20)) == pdPASS) {
+                              subtitle_ = "手机浏览器打开: " + u;
+                              subtitle_dirty_ = true;
+                              pin_banner_until_us_ = esp_timer_get_time() + 20000000LL;
+                              xSemaphoreGive(mutex_);
+                          }
+                      }
+                  }
+
+                  DisplayLockGuard lock(display_);
+                  if (!active_state) {
+                      if (ui_inited_) SetObjVisible(root_, false);
+                      return;
+                  }
+                  if (!ui_inited_) {
+                      InitUiLocked();
+                      if (!ui_inited_) return;
+                  }
+                  SetObjVisible(root_, true);
+
+                  int64_t now_us = esp_timer_get_time();
+                  uint32_t tick_ms = static_cast<uint32_t>(now_us / 1000LL);
+
+                  bool show_custom = false;
+                  bool need_img_refresh = false;
+                  int skin = 0;
+                  uint32_t e_hex = 0x38BDF8;
+                  std::string emo = "neutral";
+                  std::string sub_text;
+                  bool do_sub_update = false;
+                  bool show_sub = false;
+
+                  if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(15)) == pdPASS) {
+                      skin = chat_skin_;
+                      e_hex = eye_hex_;
+                      emo = emotion_;
+                      if (has_custom_media_ && custom_frame_count_ > 0 && psram_frames_ && front_buf_) {
+                          if (state == kDeviceStateIdle || lock_custom_in_chat_ || skin == 2) {
+                              show_custom = true;
+                              if (custom_frame_count_ > 1 &&
+                                  (now_us - last_frame_step_us_) >= static_cast<int64_t>(custom_frame_delay_ms_) * 1000LL) {
+                                  custom_frame_idx_ = (custom_frame_idx_ + 1) % custom_frame_count_;
+                                  std::memcpy(front_buf_, psram_frames_ + custom_frame_idx_ * kFrameBytes, kFrameBytes);
+                                  last_frame_step_us_ = now_us;
+                                  frame_dirty_ = true;
+                              }
+                              if (frame_dirty_) {
+                                  need_img_refresh = true;
+                                  frame_dirty_ = false;
+                              }
+                          }
+                      }
+                      if (subtitle_dirty_) {
+                          sub_text = subtitle_;
+                          subtitle_dirty_ = false;
+                          do_sub_update = true;
+                      }
+                      bool banner_pinned = (now_us < pin_banner_until_us_);
+                      show_sub = banner_pinned ||
+                                 ((state == kDeviceStateListening || state == kDeviceStateSpeaking) && !subtitle_.empty()) ||
+                                 (!subtitle_.empty() && (now_us - last_subtitle_us_) < 6000000LL);
+                      xSemaphoreGive(mutex_);
+                  }
+
+                  if (do_sub_update && sub_lbl_) lv_label_set_text(sub_lbl_, sub_text.c_str());
+                  SetObjVisible(sub_box_, show_sub);
+
+                  if (show_custom && custom_img_) {
+                      SetObjVisible(custom_img_, true);
+                      SetObjVisible(stage_, false);
+                      if (need_img_refresh || !showing_custom_) {
+                          showing_custom_ = true;
+                          dsc_toggle_ = !dsc_toggle_;
+          #if LVGL_VERSION_MAJOR >= 9
+                          lv_image_set_src(custom_img_, dsc_toggle_ ? &img_dsc_a_ : &img_dsc_b_);
+          #else
+                          lv_img_set_src(custom_img_, dsc_toggle_ ? &img_dsc_a_ : &img_dsc_b_);
+          #endif
+                          lv_obj_invalidate(custom_img_);
+                      }
+                      return;
+                  }
+
+                  showing_custom_ = false;
+                  SetObjVisible(custom_img_, false);
+                  SetObjVisible(stage_, true);
+
+                  if (skin == 1) {
+                      SetObjVisible(eye_l_, false);
+                      SetObjVisible(eye_r_, false);
+                      SetObjVisible(blush_l_, false);
+                      SetObjVisible(blush_r_, false);
+                      SetObjVisible(mouth_, false);
+                      for (int i = 0; i < 11; ++i) {
+                          SetObjVisible(eq_bars_[i], true);
+                          int wave = ((tick_ms / 45 + i * 7) % 20);
+                          int tri = (wave < 10) ? wave : (20 - wave);
+                          int amp = (state == kDeviceStateSpeaking) ? 105 :
+                                    (state == kDeviceStateListening ? 65 : 22);
+                          int h = 14 + (tri * amp) / 10;
+                          lv_obj_set_size(eq_bars_[i], 13, h);
+                          lv_obj_set_pos(eq_bars_[i], 21 + i * 18, 165 - h);
+                      }
+                      return;
+                  }
+
+                  SetObjVisible(eye_l_, true);
+                  SetObjVisible(eye_r_, true);
+                  SetObjVisible(blush_l_, true);
+                  SetObjVisible(blush_r_, true);
+
+                  bool is_love = (emo.find("love") != std::string::npos || emo.find("kiss") != std::string::npos || emo.find("heart") != std::string::npos);
+                  bool is_happy = (emo.find("happy") != std::string::npos || emo.find("laugh") != std::string::npos || emo.find("fun") != std::string::npos);
+                  bool is_sleepy = (emo.find("sleep") != std::string::npos);
+                  bool is_think = (emo.find("think") != std::string::npos || emo.find("confus") != std::string::npos);
+                  bool is_surprised = (emo.find("surpris") != std::string::npos || emo.find("shock") != std::string::npos);
+
+                  uint32_t cur_eye_c = is_love ? 0xFF4D8D : e_hex;
+                  lv_obj_set_style_bg_color(eye_l_, lv_color_hex(cur_eye_c), 0);
+                  lv_obj_set_style_bg_color(eye_r_, lv_color_hex(cur_eye_c), 0);
+                  lv_obj_set_style_shadow_color(eye_l_, lv_color_hex(cur_eye_c), 0);
+                  lv_obj_set_style_shadow_color(eye_r_, lv_color_hex(cur_eye_c), 0);
+
+                  uint32_t blink_phase = tick_ms % 3400;
+                  bool blinking = (blink_phase < 150);
+                  int look_x = 0, look_y = 0;
+                  if (is_think) {
+                      int p = (tick_ms / 120) % 16;
+                      look_x = (p < 8) ? (p - 4) * 3 : (12 - p) * 3;
+                      look_y = -6;
+                  } else if (state == kDeviceStateIdle) {
+                      uint32_t look_seg = (tick_ms / 2200) % 5;
+                      if (look_seg == 1) look_x = -8;
+                      else if (look_seg == 3) look_x = 8;
+                  }
+
+                  int ew = is_surprised ? 74 : 68;
+                  int eh = 84, ey = 36 + look_y, rad = 26;
+                  if (blinking) { eh = 8; ey = 74; rad = 4; }
+                  else if (is_sleepy) { eh = 22; ey = 68; rad = 10; }
+                  else if (is_happy) { eh = 54; ey = 48; rad = 28; }
+                  else if (is_surprised) { eh = 92; ey = 30; rad = 34; }
+
+                  lv_obj_set_size(eye_l_, ew, eh);
+                  lv_obj_set_size(eye_r_, ew, eh);
+                  lv_obj_set_pos(eye_l_, 32 + look_x, ey);
+                  lv_obj_set_pos(eye_r_, 140 + look_x, ey);
+                  lv_obj_set_style_radius(eye_l_, rad, 0);
+                  lv_obj_set_style_radius(eye_r_, rad, 0);
+
+                  bool show_spk = (!blinking && eh > 30);
+                  SetObjVisible(spk_l1_, show_spk);
+                  SetObjVisible(spk_l2_, show_spk);
+                  SetObjVisible(spk_r1_, show_spk);
+                  SetObjVisible(spk_r2_, show_spk);
+                  if (show_spk) {
+                      int sx = 12 + (look_x / 2);
+                      lv_obj_set_pos(spk_l1_, sx, 10);
+                      lv_obj_set_pos(spk_r1_, sx, 10);
+                  }
+
+                  if (state == kDeviceStateListening) {
+                      SetObjVisible(mouth_, false);
+                      for (int i = 0; i < 11; ++i) {
+                          bool mid9 = (i >= 1 && i <= 9);
+                          SetObjVisible(eq_bars_[i], mid9);
+                          if (mid9) {
+                              int wv = ((tick_ms / 50 + i * 5) % 14);
+                              int tr = (wv < 7) ? wv : (14 - wv);
+                              int bh = 8 + tr * 4;
+                              lv_obj_set_size(eq_bars_[i], 11, bh);
+                              lv_obj_set_pos(eq_bars_[i], 22 + i * 18, 166 - bh);
+                          }
+                      }
+                  } else {
+                      for (int i = 0; i < 11; ++i) SetObjVisible(eq_bars_[i], false);
+                      SetObjVisible(mouth_, true);
+                      if (state == kDeviceStateSpeaking) {
+                          int talk_p = (tick_ms / 55) % 12;
+                          int open_amt = (talk_p < 6) ? talk_p : (12 - talk_p);
+                          int mw = 28 + open_amt * 3;
+                          int mh = 8 + open_amt * 5;
+                          lv_obj_set_size(mouth_, mw, mh);
+                          lv_obj_set_pos(mouth_, 120 - mw / 2, 138 - mh / 4);
+                          lv_obj_set_style_radius(mouth_, mh / 2, 0);
+                      } else {
+                          int mw = is_happy ? 42 : 28;
+                          int mh = is_happy ? 14 : 8;
+                          lv_obj_set_size(mouth_, mw, mh);
+                          lv_obj_set_pos(mouth_, 120 - mw / 2, 138);
+                          lv_obj_set_style_radius(mouth_, mh / 2, 0);
+                      }
+                  }
+              }
+
+              static void UiWorkerTask(void* arg) {
+                  auto* self = static_cast<CompanionStudio*>(arg);
+                  while (true) {
+                      self->UpdateUiTick();
+                      vTaskDelay(pdMS_TO_TICKS(40));
+                  }
+              }
+
               static uint32_t AngleToDuty(int deg, int min_d, int max_d) {
                   int clamped = std::clamp(deg, min_d, max_d);
-                  // GeekServo 270 deg: 500us (0 deg) .. 1500us (135 deg center) .. 2500us (270 deg)
                   uint32_t pulse_us = static_cast<uint32_t>(500 + (clamped * 2000) / 270);
                   return (pulse_us * 8192U) / 20000U;
               }
-          
-              void InitPwm() {
+
+              void InitServoPwm() {
                   ledc_timer_config_t tcfg = {};
                   tcfg.speed_mode = LEDC_LOW_SPEED_MODE;
                   tcfg.duty_resolution = LEDC_TIMER_13_BIT;
-                  tcfg.timer_num = LEDC_TIMER_2; // 避开背光使用的 TIMER_0
+                  tcfg.timer_num = LEDC_TIMER_2;
                   tcfg.freq_hz = 50;
                   tcfg.clk_cfg = LEDC_AUTO_CLK;
                   ESP_ERROR_CHECK(ledc_timer_config(&tcfg));
-          
+
                   ledc_channel_config_t ncfg = {};
                   ncfg.gpio_num = kNeckPin;
                   ncfg.speed_mode = LEDC_LOW_SPEED_MODE;
@@ -101,7 +599,7 @@ jobs:
                   ncfg.duty = AngleToDuty(135, 65, 205);
                   ncfg.hpoint = 0;
                   ESP_ERROR_CHECK(ledc_channel_config(&ncfg));
-          
+
                   ledc_channel_config_t acfg = {};
                   acfg.gpio_num = kArmPin;
                   acfg.speed_mode = LEDC_LOW_SPEED_MODE;
@@ -112,7 +610,7 @@ jobs:
                   acfg.hpoint = 0;
                   ESP_ERROR_CHECK(ledc_channel_config(&acfg));
               }
-          
+
               void WritePoseImmediate(int neck_deg, int arm_deg) {
                   cur_neck_ = std::clamp(neck_deg, 65, 205);
                   cur_arm_  = std::clamp(arm_deg,  45, 225);
@@ -121,147 +619,447 @@ jobs:
                   ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_5, AngleToDuty(cur_arm_, 45, 225));
                   ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_5);
               }
-          
+
               void RelaxPwm() {
-                  // 动作结束后释放PWM脉冲，彻底消除舵机待机微弱电流声并省电
                   ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_4, 0);
                   ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_5, 0);
               }
-          
+
               void GlideTo(int target_neck, int target_arm, int duration_ms) {
                   int steps = std::max(1, duration_ms / 20);
-                  int start_n = cur_neck_;
-                  int start_a = cur_arm_;
+                  int start_n = cur_neck_, start_a = cur_arm_;
                   for (int i = 1; i <= steps; ++i) {
-                      int n = start_n + ((target_neck - start_n) * i) / steps;
-                      int a = start_a + ((target_arm  - start_a) * i) / steps;
-                      WritePoseImmediate(n, a);
+                      WritePoseImmediate(start_n + ((target_neck - start_n) * i) / steps,
+                                         start_a + ((target_arm  - start_a) * i) / steps);
                       vTaskDelay(pdMS_TO_TICKS(20));
                   }
               }
-          
-              void RunAction(const Command& cmd) {
+
+              void RunServoAction(const ServoCommand& cmd) {
                   switch (cmd.id) {
                       case kBootCenter:
                           vTaskDelay(pdMS_TO_TICKS(600));
-                          WritePoseImmediate(135, 135);
-                          vTaskDelay(pdMS_TO_TICKS(300));
-                          // 开机轻晃一下头和手表示舵机自检通过，随后稳稳停在135度正中间！
-                          GlideTo(118, 160, 260);
-                          GlideTo(152, 110, 320);
-                          GlideTo(135, 135, 280);
-                          vTaskDelay(pdMS_TO_TICKS(200));
-                          RelaxPwm();
-                          break;
-          
-                      case kWaveHello: // 1. 热情招手
+                          WritePoseImmediate(135, 135); vTaskDelay(pdMS_TO_TICKS(300));
+                          GlideTo(118, 160, 260); GlideTo(152, 110, 320); GlideTo(135, 135, 280);
+                          vTaskDelay(pdMS_TO_TICKS(200)); RelaxPwm(); break;
+                      case kWaveHello:
                           GlideTo(122, 195, 320);
-                          for (int i = 0; i < 4; ++i) {
-                              GlideTo(122, 155, 180);
-                              GlideTo(128, 200, 180);
-                          }
-                          GlideTo(135, 135, 360);
-                          RelaxPwm();
-                          break;
-          
-                      case kHappyDance: // 2. 开心扭扭舞
-                          for (int i = 0; i < 3; ++i) {
-                              GlideTo(100, 195, 260);
-                              GlideTo(170, 90,  260);
-                          }
-                          GlideTo(115, 185, 220);
-                          GlideTo(155, 185, 220);
-                          GlideTo(135, 135, 320);
-                          RelaxPwm();
-                          break;
-          
-                      case kShyPeekaboo: // 3. 害羞躲猫猫
-                          GlideTo(185, 205, 550);
-                          vTaskDelay(pdMS_TO_TICKS(700));
-                          GlideTo(145, 175, 420); // 偷偷瞄一眼
-                          vTaskDelay(pdMS_TO_TICKS(350));
-                          GlideTo(135, 135, 450);
-                          RelaxPwm();
-                          break;
-          
-                      case kLookAround: // 4. 左右张望找宝贝
-                          GlideTo(90,  135, 480);
-                          vTaskDelay(pdMS_TO_TICKS(450));
-                          GlideTo(180, 145, 650);
-                          vTaskDelay(pdMS_TO_TICKS(450));
-                          GlideTo(135, 135, 420);
-                          RelaxPwm();
-                          break;
-          
-                      case kRaiseHand: // 5. 举手抢答
-                          GlideTo(135, 210, 260);
-                          vTaskDelay(pdMS_TO_TICKS(2200));
-                          GlideTo(135, 135, 400);
-                          RelaxPwm();
-                          break;
-          
-                      case kCheerCelebrate: // 6. 欢呼庆祝棒棒哒
-                          for (int i = 0; i < 3; ++i) {
-                              GlideTo(118, 210, 220);
-                              GlideTo(152, 145, 220);
-                          }
-                          GlideTo(135, 135, 320);
-                          RelaxPwm();
-                          break;
-          
-                      case kShakeHead: // 7. 摇头说不
-                          for (int i = 0; i < 3; ++i) {
-                              GlideTo(102, 135, 190);
-                              GlideTo(168, 135, 190);
-                          }
-                          GlideTo(135, 135, 220);
-                          RelaxPwm();
-                          break;
-          
-                      case kSalute: // 8. 小兵敬礼
-                          GlideTo(135, 190, 240);
-                          vTaskDelay(pdMS_TO_TICKS(1300));
-                          GlideTo(135, 135, 300);
-                          RelaxPwm();
-                          break;
-          
-                      case kSleepyGoodnight: // 9. 犯困晚安
-                          GlideTo(158, 80, 1100);
-                          vTaskDelay(pdMS_TO_TICKS(800));
-                          RelaxPwm();
-                          break;
-          
-                      case kStandCenter: // 10. 立正归中 (135度对位标准)
-                          GlideTo(135, 135, 360);
-                          vTaskDelay(pdMS_TO_TICKS(200));
-                          RelaxPwm();
-                          break;
-          
+                          for (int i = 0; i < 4; ++i) { GlideTo(122, 155, 180); GlideTo(128, 200, 180); }
+                          GlideTo(135, 135, 360); RelaxPwm(); break;
+                      case kHappyDance:
+                          for (int i = 0; i < 3; ++i) { GlideTo(100, 195, 260); GlideTo(170, 90, 260); }
+                          GlideTo(115, 185, 220); GlideTo(155, 185, 220); GlideTo(135, 135, 320);
+                          RelaxPwm(); break;
+                      case kShyPeekaboo:
+                          GlideTo(185, 205, 550); vTaskDelay(pdMS_TO_TICKS(700));
+                          GlideTo(145, 175, 420); vTaskDelay(pdMS_TO_TICKS(350));
+                          GlideTo(135, 135, 450); RelaxPwm(); break;
+                      case kLookAround:
+                          GlideTo(90, 135, 480);  vTaskDelay(pdMS_TO_TICKS(450));
+                          GlideTo(180, 145, 650); vTaskDelay(pdMS_TO_TICKS(450));
+                          GlideTo(135, 135, 420); RelaxPwm(); break;
+                      case kRaiseHand:
+                          GlideTo(135, 210, 260); vTaskDelay(pdMS_TO_TICKS(2200));
+                          GlideTo(135, 135, 400); RelaxPwm(); break;
+                      case kCheerCelebrate:
+                          for (int i = 0; i < 3; ++i) { GlideTo(118, 210, 220); GlideTo(152, 145, 220); }
+                          GlideTo(135, 135, 320); RelaxPwm(); break;
+                      case kShakeHead:
+                          for (int i = 0; i < 3; ++i) { GlideTo(102, 135, 190); GlideTo(168, 135, 190); }
+                          GlideTo(135, 135, 220); RelaxPwm(); break;
+                      case kSalute:
+                          GlideTo(135, 190, 240); vTaskDelay(pdMS_TO_TICKS(1300));
+                          GlideTo(135, 135, 300); RelaxPwm(); break;
+                      case kSleepyGoodnight:
+                          GlideTo(158, 80, 1100); vTaskDelay(pdMS_TO_TICKS(800));
+                          RelaxPwm(); break;
+                      case kStandCenter:
+                          GlideTo(135, 135, 360); vTaskDelay(pdMS_TO_TICKS(200));
+                          RelaxPwm(); break;
                       case kCustomPose:
-                          GlideTo(cmd.neck_deg, cmd.arm_deg, 420);
-                          vTaskDelay(pdMS_TO_TICKS(200));
-                          RelaxPwm();
-                          break;
+                          GlideTo(cmd.neck_deg, cmd.arm_deg, 420); vTaskDelay(pdMS_TO_TICKS(200));
+                          RelaxPwm(); break;
                   }
               }
-          
-              static void WorkerTask(void* arg) {
-                  auto* self = static_cast<CompanionServos*>(arg);
-                  Command cmd = {};
+
+              static void ServoWorkerTask(void* arg) {
+                  auto* self = static_cast<CompanionStudio*>(arg);
+                  ServoCommand cmd = {};
                   while (true) {
-                      if (xQueueReceive(self->cmd_queue_, &cmd, portMAX_DELAY) == pdPASS) {
-                          self->RunAction(cmd);
+                      if (xQueueReceive(self->servo_queue_, &cmd, portMAX_DELAY) == pdPASS) {
+                          self->RunServoAction(cmd);
                       }
                   }
               }
-          
-              void SendCommand(ActionId id, int neck_deg = 135, int arm_deg = 135) {
-                  if (!cmd_queue_) return;
-                  Command cmd{id, neck_deg, arm_deg};
-                  xQueueOverwrite(cmd_queue_, &cmd);
+
+              void TriggerNamedAction(const std::string& act) {
+                  if (act.find("wave") != std::string::npos || act.find("招手") != std::string::npos || act.find("招呼") != std::string::npos) SendServo(kWaveHello);
+                  else if (act.find("dance") != std::string::npos || act.find("舞") != std::string::npos) SendServo(kHappyDance);
+                  else if (act.find("shy") != std::string::npos || act.find("peek") != std::string::npos || act.find("害羞") != std::string::npos || act.find("猫") != std::string::npos) SendServo(kShyPeekaboo);
+                  else if (act.find("look") != std::string::npos || act.find("张望") != std::string::npos || act.find("找") != std::string::npos) SendServo(kLookAround);
+                  else if (act.find("raise") != std::string::npos || act.find("举手") != std::string::npos) SendServo(kRaiseHand);
+                  else if (act.find("cheer") != std::string::npos || act.find("celebrate") != std::string::npos || act.find("欢呼") != std::string::npos || act.find("棒") != std::string::npos) SendServo(kCheerCelebrate);
+                  else if (act.find("shake") != std::string::npos || act.find("摇头") != std::string::npos) SendServo(kShakeHead);
+                  else if (act.find("salute") != std::string::npos || act.find("敬礼") != std::string::npos) SendServo(kSalute);
+                  else if (act.find("sleep") != std::string::npos || act.find("night") != std::string::npos || act.find("晚安") != std::string::npos || act.find("困") != std::string::npos) SendServo(kSleepyGoodnight);
+                  else SendServo(kStandCenter);
               }
-          
-              void RegisterTools() {
+
+              static inline const char kMobileHtml[] = R"HTML(<!DOCTYPE html>
+          <html lang="zh-CN"><head><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+          <title>小智陪伴机器人·魔法屏幕遥控台</title>
+          <style>
+          *{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+          body{margin:0;background:#FFF5F8;color:#334155;padding:12px 12px 40px}
+          .hd{background:linear-gradient(135deg,#FF7EB3,#7AF0D8);padding:16px;border-radius:18px;color:#0F172A;box-shadow:0 6px 18px rgba(255,126,179,.22);margin-bottom:12px}
+          .hd h1{margin:0;font-size:19px}.hd p{margin:4px 0 0;font-size:12px;opacity:.85}
+          .tabs{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:12px}
+          .tab{background:#fff;border:2px solid #FBCFE8;border-radius:12px;padding:9px 4px;text-align:center;font-size:12px;font-weight:700;cursor:pointer}
+          .tab.on{background:#EC4899;color:#fff;border-color:#EC4899}
+          .card{background:#fff;border-radius:18px;padding:14px;box-shadow:0 4px 14px rgba(0,0,0,.05);display:none}
+          .card.on{display:block}
+          canvas{width:240px;height:240px;border-radius:16px;border:3px solid #F9A8D4;display:block;margin:8px auto;background:#0B1020;touch-action:none}
+          .btn{display:block;width:100%;padding:12px;border:none;border-radius:12px;background:linear-gradient(135deg,#EC4899,#8B5CF6);color:#fff;font-size:15px;font-weight:700;margin-top:10px;cursor:pointer}
+          .btn.sec{background:#0EA5E9;margin-top:8px}.btn.ghost{background:#F1F5F9;color:#334155}
+          .grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}
+          .grid5{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-top:8px}
+          .chip{padding:9px 6px;border-radius:10px;border:1px solid #E2E8F0;background:#F8FAFC;font-size:13px;font-weight:600;text-align:center;cursor:pointer}
+          textarea,input[type=text]{width:100%;border:2px solid #E2E8F0;border-radius:12px;padding:10px;font-size:15px;margin-top:6px}
+          label{font-size:13px;font-weight:700;display:block;margin-top:10px}
+          #toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:#0F172A;color:#fff;padding:9px 18px;border-radius:99px;font-size:13px;display:none;z-index:99}
+          </style></head><body>
+          <div class="hd"><h1>✨ 魔法屏幕与动作遥控台</h1><p>照片 · 动态GIF · 彩色留言卡 · 宝贝涂鸦 · 10动作遥控</p></div>
+          <div class="tabs">
+            <div class="tab on" onclick="sw(0)">📸 照片/动图</div>
+            <div class="tab" onclick="sw(1)">💌 留言海报</div>
+            <div class="tab" onclick="sw(2)">🎨 手指涂鸦</div>
+            <div class="tab" onclick="sw(3)">🤖 萌脸/遥控</div>
+          </div>
+
+          <div class="card on" id="c0">
+            <canvas id="cv0" width="240" height="240"></canvas>
+            <input type="file" id="fimg" accept="image/*" multiple style="display:none" onchange="onFiles(this.files)">
+            <button class="btn sec" onclick="document.getElementById('fimg').click()">📂 选手机照片 / GIF动图 / 多图相册</button>
+            <label>动画/轮播速度：<span id="spv">200</span> 毫秒/帧</label>
+            <input type="range" min="80" max="2000" step="40" value="200" style="width:100%" oninput="spv.innerText=this.value">
+            <label style="display:flex;align-items:center;gap:6px;font-weight:600"><input type="checkbox" id="lk0"> 语音聊天时也一直保持显示这张图</label>
+            <button class="btn" onclick="sendFrames()">🚀 一键投送到机器人屏幕</button>
+            <label>一键内置动态屏保：</label>
+            <div class="grid2">
+              <div class="chip" onclick="presetAnim('heart')">💖 跳动彩虹爱心</div>
+              <div class="chip" onclick="presetAnim('clock')">⏰ 卡通大字时钟</div>
+              <div class="chip" onclick="presetAnim('star')">🌙 晚安眨眼星星</div>
+              <div class="chip" onclick="clearCustom()">👀 恢复灵动大眼脸</div>
+            </div>
+          </div>
+
+          <div class="card" id="c1">
+            <canvas id="cv1" width="240" height="240"></canvas>
+            <label>输入给宝贝的小纸条（支持手机自带彩色 Emoji）：</label>
+            <textarea id="msg" rows="3" oninput="drawCard()">👑 糖糖宝贝早安！
+          今天也是超棒的一天 🍓✨</textarea>
+            <label>选择海报配色：</label>
+            <div class="grid5">
+              <div class="chip" style="background:#FF7EB3;color:#fff" onclick="setBg(0)">蜜桃</div>
+              <div class="chip" style="background:#38BDF8;color:#fff" onclick="setBg(1)">晴空</div>
+              <div class="chip" style="background:#A855F7;color:#fff" onclick="setBg(2)">星紫</div>
+              <div class="chip" style="background:#10B981;color:#fff" onclick="setBg(3)">薄荷</div>
+              <div class="chip" style="background:#0F172A;color:#fff" onclick="setBg(4)">夜空</div>
+            </div>
+            <label>字号大小：</label>
+            <input type="range" id="fsz" min="18" max="44" value="26" style="width:100%" oninput="drawCard()">
+            <button class="btn" onclick="sendCanvas(cv1)">💌 立即弹到机器人脸上</button>
+          </div>
+
+          <div class="card" id="c2">
+            <canvas id="cv2" width="240" height="240"></canvas>
+            <div class="grid5" id="pal"></div>
+            <div class="grid2">
+              <button class="btn ghost" onclick="clrPad()">🧹 清空画板</button>
+              <button class="btn" style="margin-top:8px" onclick="sendCanvas(cv2)">🎨 投送画作上屏</button>
+            </div>
+          </div>
+
+          <div class="card" id="c3">
+            <label>语音聊天时的屏幕模式：</label>
+            <div class="grid2">
+              <div class="chip" onclick="setCfg(0,-1)">👀 灵动眨眼大萌脸</div>
+              <div class="chip" onclick="setCfg(1,-1)">🎵 炫彩彩虹声波</div>
+            </div>
+            <label>给大眼睛换颜色：</label>
+            <div class="grid5">
+              <div class="chip" style="background:#38BDF8;color:#fff" onclick="setCfg(-1,0x38BDF8)">天青</div>
+              <div class="chip" style="background:#FF6B9E;color:#fff" onclick="setCfg(-1,0xFF6B9E)">樱粉</div>
+              <div class="chip" style="background:#C084FC;color:#fff" onclick="setCfg(-1,0xC084FC)">星紫</div>
+              <div class="chip" style="background:#FACC15;color:#000" onclick="setCfg(-1,0xFACC15)">暖金</div>
+              <div class="chip" style="background:#4ADE80;color:#000" onclick="setCfg(-1,0x4ADE80)">薄荷</div>
+            </div>
+            <label>遥控机器人做 10 套动作：</label>
+            <div class="grid2">
+              <div class="chip" onclick="act('wave_hello')">👋 热情招手</div>
+              <div class="chip" onclick="act('happy_dance')">💃 开心扭扭舞</div>
+              <div class="chip" onclick="act('shy_peekaboo')">🙈 害羞躲猫猫</div>
+              <div class="chip" onclick="act('look_around')">👀 左右找宝贝</div>
+              <div class="chip" onclick="act('raise_hand')">🙋 举手抢答</div>
+              <div class="chip" onclick="act('cheer_celebrate')">🎉 欢呼棒棒哒</div>
+              <div class="chip" onclick="act('shake_head')">🙅 摇头说不</div>
+              <div class="chip" onclick="act('salute')">🫡 小兵敬礼</div>
+              <div class="chip" onclick="act('sleepy_goodnight')">😴 犯困晚安</div>
+              <div class="chip" onclick="act('stand_center')">🎯 立正归中</div>
+            </div>
+            <label>自由拖动脖子 (<span id="nv">135</span>°) 与右手 (<span id="av">135</span>°)：</label>
+            <input type="range" id="ns" min="65" max="205" value="135" style="width:100%" onchange="pose()" oninput="nv.innerText=this.value">
+            <input type="range" id="as" min="45" max="225" value="135" style="width:100%" onchange="pose()" oninput="av.innerText=this.value">
+            <button class="btn ghost" style="margin-top:14px" onclick="flipSwap()">🔄 若投图颜色偏色点此一键校准</button>
+          </div>
+          <div id="toast"></div>
+          <script>
+          let frames=[],bgIdx=0,pCol='#FF6B9E',drawing=false,lx=0,ly=0;
+          const bgs=[['#FF758C','#FF7EB3'],['#0284C7','#38BDF8'],['#6D28D9','#C084FC'],['#059669','#34D399'],['#0F172A','#1E293B']];
+          function tip(t){const e=document.getElementById('toast');e.innerText=t;e.style.display='block';setTimeout(()=>e.style.display='none',2200);}
+          function sw(n){document.querySelectorAll('.tab').forEach((e,i)=>e.classList.toggle('on',i===n));document.querySelectorAll('.card').forEach((e,i)=>e.classList.toggle('on',i===n));}
+          function to565(cv){
+            const d=cv.getContext('2d').getImageData(0,0,240,240).data,u=new Uint8Array(115200);
+            for(let i=0,j=0;i<d.length;i+=4,j+=2){
+              const v=((d[i]&0xF8)<<8)|((d[i+1]&0xFC)<<3)|(d[i+2]>>3);
+              u[j]=v&0xFF;u[j+1]=(v>>8)&0xFF;
+            }
+            return u;
+          }
+          function fitDraw(ctx,src,w,h){
+            ctx.fillStyle='#000';ctx.fillRect(0,0,240,240);
+            const s=Math.max(240/w,240/h),nw=w*s,nh=h*s;
+            ctx.drawImage(src,(240-nw)/2,(240-nh)/2,nw,nh);
+          }
+          async function onFiles(fl){
+            if(!fl||!fl.length)return;
+            frames=[];const cv=document.getElementById('cv0'),ctx=cv.getContext('2d');
+            if(fl.length===1 && fl[0].type==='image/gif' && 'ImageDecoder' in window){
+              try{
+                const buf=await fl[0].arrayBuffer();
+                const dec=new ImageDecoder({data:buf,type:'image/gif'});
+                await dec.tracks.ready;
+                const total=dec.tracks.selectedTrack.frameCount||1,step=Math.max(1,Math.ceil(total/10));
+                for(let i=0;i<total && frames.length<10;i+=step){
+                  const vf=(await dec.decode({frameIndex:i})).image;
+                  fitDraw(ctx,vf,vf.displayWidth,vf.displayHeight);vf.close();
+                  frames.push(to565(cv));
+                }
+                tip('已提取 GIF 动图 '+frames.length+' 帧！点下方按钮投送');return;
+              }catch(e){}
+            }
+            const lim=Math.min(fl.length,10);
+            for(let i=0;i<lim;i++){
+              const bmp=await createImageBitmap(fl[i]);
+              fitDraw(ctx,bmp,bmp.width,bmp.height);bmp.close();
+              frames.push(to565(cv));
+            }
+            tip(frames.length>1?('已生成 '+frames.length+' 张轮播相册！'):'照片已就绪，点投送即可上屏！');
+          }
+          async function sendRawList(list,delay,lock){
+            tip('正在投送到屏幕 (共'+list.length+'帧)...');
+            await fetch('/api/anim_init?count='+list.length+'&delay='+delay+'&lock='+(lock?1:0),{method:'POST'});
+            for(let i=0;i<list.length;i++){
+              await fetch('/api/frame?idx='+i,{method:'POST',body:list[i]});
+            }
+            tip('✨ 已成功亮在机器人屏幕上！');
+          }
+          function sendFrames(){
+            if(!frames.length){tip('请先选一张照片或动图哦');return;}
+            sendRawList(frames,document.querySelector('#c0 input[type=range]').value,document.getElementById('lk0').checked);
+          }
+          function sendCanvas(cv){sendRawList([to565(cv)],500,document.getElementById('lk0').checked);}
+          function setBg(i){bgIdx=i;drawCard();}
+          function drawCard(){
+            const cv=document.getElementById('cv1'),ctx=cv.getContext('2d'),g=ctx.createLinearGradient(0,0,240,240);
+            g.addColorStop(0,bgs[bgIdx][0]);g.addColorStop(1,bgs[bgIdx][1]);
+            ctx.fillStyle=g;ctx.fillRect(0,0,240,240);
+            ctx.strokeStyle='rgba(255,255,255,.35)';ctx.lineWidth=4;ctx.strokeRect(10,10,220,220);
+            const sz=parseInt(document.getElementById('fsz').value),lines=document.getElementById('msg').value.split('\n');
+            ctx.font='bold '+sz+'px sans-serif';ctx.fillStyle='#FFF';ctx.textAlign='center';ctx.textBaseline='middle';
+            const lh=sz*1.32,sy=120-((lines.length-1)*lh)/2;
+            lines.forEach((ln,i)=>ctx.fillText(ln,120,sy+i*lh,212));
+          }
+          function presetAnim(tp){
+            const cv=document.getElementById('cv0'),ctx=cv.getContext('2d');frames=[];
+            for(let f=0;f<8;f++){
+              ctx.fillStyle='#0B1020';ctx.fillRect(0,0,240,240);
+              if(tp==='heart'){
+                const s=56+Math.sin(f*Math.PI/4)*18;ctx.font=s+'px sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';
+                ctx.fillText('💖',120,105);ctx.font='bold 22px sans-serif';ctx.fillStyle='#F9A8D4';ctx.fillText('最爱宝贝啦 ✨',120,192);
+              }else if(tp==='clock'){
+                const d=new Date(),hh=String(d.getHours()).padStart(2,'0'),mm=String(d.getMinutes()).padStart(2,'0');
+                ctx.fillStyle='#1E1B4B';ctx.fillRect(0,0,240,240);ctx.font='bold 56px sans-serif';ctx.fillStyle='#38BDF8';ctx.textAlign='center';
+                ctx.fillText(hh+(f%2?':':' ')+mm,120,115);ctx.font='bold 20px sans-serif';ctx.fillStyle='#FDE047';ctx.fillText('🌟 快乐每一天 🌟',120,180);
+              }else{
+                ctx.font=(48+(f%2)*8)+'px sans-serif';ctx.textAlign='center';ctx.fillText('🌙',120,105);
+                ctx.font='bold 22px sans-serif';ctx.fillStyle='#C4B5FD';ctx.fillText('宝贝晚安好梦 ⭐',120,185);
+              }
+              frames.push(to565(cv));
+            }
+            sendRawList(frames,tp==='clock'?500:220,false);
+          }
+          function clearCustom(){fetch('/api/cfg?clear=1',{method:'POST'});tip('已恢复灵动眨眼大萌脸！');}
+          function setCfg(s,c){fetch('/api/cfg?skin='+s+'&color='+c,{method:'POST'});tip('✨ 屏幕样式已切换！');}
+          function flipSwap(){fetch('/api/cfg?flip_swap=1',{method:'POST'});tip('已切换色彩校准并刷新！');}
+          function act(a){fetch('/api/servo?act='+a,{method:'POST'});tip('🤖 正在执行动作！');}
+          function pose(){fetch('/api/servo?neck='+ns.value+'&arm='+as.value,{method:'POST'});}
+          const cv2=document.getElementById('cv2'),cx2=cv2.getContext('2d');
+          function clrPad(){cx2.fillStyle='#0B1020';cx2.fillRect(0,0,240,240);}clrPad();
+          ['#FF6B9E','#FACC15','#4ADE80','#38BDF8','#C084FC','#FB923C','#FFFFFF','#EF4444'].forEach(c=>{
+            const d=document.createElement('div');d.className='chip';d.style.background=c;d.innerHTML='&nbsp;';
+            d.onclick=()=>{pCol=c;};document.getElementById('pal').appendChild(d);
+          });
+          function pt2(e){const r=cv2.getBoundingClientRect(),t=e.touches?e.touches[0]:e;return [(t.clientX-r.left)*240/r.width,(t.clientY-r.top)*240/r.height];}
+          cv2.onpointerdown=e=>{drawing=true;[lx,ly]=pt2(e);};
+          cv2.onpointermove=e=>{if(!drawing)return;const [x,y]=pt2(e);cx2.strokeStyle=pCol;cx2.lineWidth=7;cx2.lineCap='round';cx2.beginPath();cx2.moveTo(lx,ly);cx2.lineTo(x,y);cx2.stroke();[lx,ly]=[x,y];};
+          window.onpointerup=()=>{drawing=false;};
+          drawCard();
+          </script></body></html>)HTML";
+
+              static void ApplyByteOrder(uint8_t* buf, bool swap_bytes) {
+                  if (!swap_bytes || !buf) return;
+                  for (size_t i = 0; i < kFrameBytes; i += 2) {
+                      uint8_t tmp = buf[i];
+                      buf[i] = buf[i + 1];
+                      buf[i + 1] = tmp;
+                  }
+              }
+
+              static esp_err_t HttpIndexHandler(httpd_req_t* req) {
+                  httpd_resp_set_type(req, "text/html; charset=utf-8");
+                  return httpd_resp_send(req, kMobileHtml, HTTPD_RESP_USE_STRLEN);
+              }
+
+              static esp_err_t HttpAnimInitHandler(httpd_req_t* req) {
+                  auto* self = static_cast<CompanionStudio*>(req->user_ctx);
+                  char q[96] = {};
+                  int count = 1, delay_ms = 200, lock_chat = 0;
+                  if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+                      char v[16];
+                      if (httpd_query_key_value(q, "count", v, sizeof(v)) == ESP_OK) count = std::atoi(v);
+                      if (httpd_query_key_value(q, "delay", v, sizeof(v)) == ESP_OK) delay_ms = std::atoi(v);
+                      if (httpd_query_key_value(q, "lock", v, sizeof(v)) == ESP_OK) lock_chat = std::atoi(v);
+                  }
+                  if (xSemaphoreTake(self->mutex_, pdMS_TO_TICKS(100)) == pdPASS) {
+                      self->custom_frame_count_ = std::clamp(count, 1, kMaxFrames);
+                      self->custom_frame_delay_ms_ = std::clamp(delay_ms, 60, 5000);
+                      self->lock_custom_in_chat_ = (lock_chat != 0);
+                      self->custom_frame_idx_ = 0;
+                      xSemaphoreGive(self->mutex_);
+                  }
+                  return httpd_resp_send(req, "OK", 2);
+              }
+
+              static esp_err_t HttpFrameHandler(httpd_req_t* req) {
+                  auto* self = static_cast<CompanionStudio*>(req->user_ctx);
+                  if (!self->psram_frames_ || !self->front_buf_ || req->content_len != kFrameBytes) {
+                      return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad size");
+                  }
+                  char q[48] = {};
+                  int idx = 0;
+                  if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+                      char v[16];
+                      if (httpd_query_key_value(q, "idx", v, sizeof(v)) == ESP_OK) idx = std::atoi(v);
+                  }
+                  idx = std::clamp(idx, 0, kMaxFrames - 1);
+                  uint8_t* dst = self->psram_frames_ + idx * kFrameBytes;
+
+                  size_t received = 0;
+                  while (received < kFrameBytes) {
+                      int r = httpd_req_recv(req, reinterpret_cast<char*>(dst + received), kFrameBytes - received);
+                      if (r <= 0) {
+                          if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+                          return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Recv err");
+                      }
+                      received += static_cast<size_t>(r);
+                  }
+
+                  if (xSemaphoreTake(self->mutex_, pdMS_TO_TICKS(100)) == pdPASS) {
+                      ApplyByteOrder(dst, self->swap_rgb_bytes_);
+                      if (idx == 0) {
+                          std::memcpy(self->front_buf_, dst, kFrameBytes);
+                          self->has_custom_media_ = true;
+                          self->frame_dirty_ = true;
+                          self->last_frame_step_us_ = esp_timer_get_time();
+                      }
+                      xSemaphoreGive(self->mutex_);
+                  }
+                  return httpd_resp_send(req, "OK", 2);
+              }
+
+              static esp_err_t HttpCfgHandler(httpd_req_t* req) {
+                  auto* self = static_cast<CompanionStudio*>(req->user_ctx);
+                  char q[96] = {};
+                  if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+                      char v[24];
+                      if (xSemaphoreTake(self->mutex_, pdMS_TO_TICKS(100)) == pdPASS) {
+                          if (httpd_query_key_value(q, "clear", v, sizeof(v)) == ESP_OK) {
+                              self->has_custom_media_ = false;
+                              self->lock_custom_in_chat_ = false;
+                              self->chat_skin_ = 0;
+                          }
+                          if (httpd_query_key_value(q, "skin", v, sizeof(v)) == ESP_OK) {
+                              int sk = std::atoi(v);
+                              if (sk >= 0) self->chat_skin_ = sk;
+                          }
+                          if (httpd_query_key_value(q, "color", v, sizeof(v)) == ESP_OK) {
+                              long c = std::strtol(v, nullptr, 0);
+                              if (c > 0) self->eye_hex_ = static_cast<uint32_t>(c);
+                          }
+                          if (httpd_query_key_value(q, "flip_swap", v, sizeof(v)) == ESP_OK) {
+                              self->swap_rgb_bytes_ = !self->swap_rgb_bytes_;
+                              if (self->psram_frames_ && self->front_buf_) {
+                                  for (int i = 0; i < self->custom_frame_count_; ++i) {
+                                      ApplyByteOrder(self->psram_frames_ + i * kFrameBytes, true);
+                                  }
+                                  std::memcpy(self->front_buf_, self->psram_frames_, kFrameBytes);
+                                  self->frame_dirty_ = true;
+                              }
+                          }
+                          xSemaphoreGive(self->mutex_);
+                      }
+                  }
+                  return httpd_resp_send(req, "OK", 2);
+              }
+
+              static esp_err_t HttpServoHandler(httpd_req_t* req) {
+                  auto* self = static_cast<CompanionStudio*>(req->user_ctx);
+                  char q[96] = {};
+                  if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+                      char v1[32] = {}, v2[16] = {};
+                      if (httpd_query_key_value(q, "act", v1, sizeof(v1)) == ESP_OK) {
+                          self->TriggerNamedAction(v1);
+                      } else if (httpd_query_key_value(q, "neck", v1, sizeof(v1)) == ESP_OK &&
+                                 httpd_query_key_value(q, "arm", v2, sizeof(v2)) == ESP_OK) {
+                          self->SendServo(kCustomPose, std::atoi(v1), std::atoi(v2));
+                      }
+                  }
+                  return httpd_resp_send(req, "OK", 2);
+              }
+
+              void StartWebServer() {
+                  if (httpd_) return;
+                  httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+                  cfg.stack_size = 8192;
+                  cfg.max_uri_handlers = 10;
+                  cfg.lru_purge_enable = true;
+                  if (httpd_start(&httpd_, &cfg) == ESP_OK) {
+                      const httpd_uri_t u_idx  = { "/",              HTTP_GET,  &CompanionStudio::HttpIndexHandler,    this };
+                      const httpd_uri_t u_init = { "/api/anim_init", HTTP_POST, &CompanionStudio::HttpAnimInitHandler, this };
+                      const httpd_uri_t u_frm  = { "/api/frame",     HTTP_POST, &CompanionStudio::HttpFrameHandler,    this };
+                      const httpd_uri_t u_cfg  = { "/api/cfg",       HTTP_POST, &CompanionStudio::HttpCfgHandler,      this };
+                      const httpd_uri_t u_srv  = { "/api/servo",     HTTP_POST, &CompanionStudio::HttpServoHandler,    this };
+                      httpd_register_uri_handler(httpd_, &u_idx);
+                      httpd_register_uri_handler(httpd_, &u_init);
+                      httpd_register_uri_handler(httpd_, &u_frm);
+                      httpd_register_uri_handler(httpd_, &u_cfg);
+                      httpd_register_uri_handler(httpd_, &u_srv);
+                  }
+              }
+
+              void RegisterMcpTools() {
                   auto& mcp = McpServer::GetInstance();
                   mcp.AddTool(
                       "self.robot.perform_action",
@@ -269,36 +1067,13 @@ jobs:
                       "参数 action 可选值: wave_hello(热情招手), happy_dance(开心扭扭舞), shy_peekaboo(害羞躲猫猫), "
                       "look_around(左右张望找人), raise_hand(举手抢答), cheer_celebrate(欢呼庆祝), "
                       "shake_head(摇头), salute(敬礼), sleepy_goodnight(犯困晚安), stand_center(立正归中)。",
-                      PropertyList({
-                          Property("action", kPropertyTypeString)
-                      }),
+                      PropertyList({ Property("action", kPropertyTypeString) }),
                       [this](const PropertyList& props) -> ReturnValue {
-                          std::string act = props["action"].value<std::string>();
-                          if (act.find("wave") != std::string::npos || act.find("招手") != std::string::npos || act.find("招呼") != std::string::npos) {
-                              SendCommand(kWaveHello);
-                          } else if (act.find("dance") != std::string::npos || act.find("舞") != std::string::npos) {
-                              SendCommand(kHappyDance);
-                          } else if (act.find("shy") != std::string::npos || act.find("peek") != std::string::npos || act.find("害羞") != std::string::npos || act.find("猫") != std::string::npos) {
-                              SendCommand(kShyPeekaboo);
-                          } else if (act.find("look") != std::string::npos || act.find("张望") != std::string::npos || act.find("找") != std::string::npos) {
-                              SendCommand(kLookAround);
-                          } else if (act.find("raise") != std::string::npos || act.find("举手") != std::string::npos) {
-                              SendCommand(kRaiseHand);
-                          } else if (act.find("cheer") != std::string::npos || act.find("celebrate") != std::string::npos || act.find("欢呼") != std::string::npos || act.find("棒") != std::string::npos) {
-                              SendCommand(kCheerCelebrate);
-                          } else if (act.find("shake") != std::string::npos || act.find("摇头") != std::string::npos) {
-                              SendCommand(kShakeHead);
-                          } else if (act.find("salute") != std::string::npos || act.find("敬礼") != std::string::npos) {
-                              SendCommand(kSalute);
-                          } else if (act.find("sleep") != std::string::npos || act.find("night") != std::string::npos || act.find("晚安") != std::string::npos || act.find("困") != std::string::npos) {
-                              SendCommand(kSleepyGoodnight);
-                          } else {
-                              SendCommand(kStandCenter);
-                          }
+                          TriggerNamedAction(props["action"].value<std::string>());
                           return true;
                       }
                   );
-          
+
                   mcp.AddTool(
                       "self.robot.set_pose",
                       "自由设置机器人脖子左右角度(neck_angle: 65到205，135为正中)和右手上下角度(arm_angle: 45到225，135为正中)。",
@@ -307,30 +1082,86 @@ jobs:
                           Property("arm_angle", kPropertyTypeInteger, 45, 225)
                       }),
                       [this](const PropertyList& props) -> ReturnValue {
-                          int n = props["neck_angle"].value<int>();
-                          int a = props["arm_angle"].value<int>();
-                          SendCommand(kCustomPose, n, a);
+                          SendServo(kCustomPose, props["neck_angle"].value<int>(), props["arm_angle"].value<int>());
+                          return true;
+                      }
+                  );
+
+                  mcp.AddTool(
+                      "self.screen.show_mobile_url",
+                      "查询并在机器人屏幕上显示手机网页遥控台网址(IP地址)。当用户询问怎么用手机设置屏幕、传图片、查询网址或打开控制面板时调用。",
+                      PropertyList(),
+                      [this](const PropertyList&) -> ReturnValue {
+                          ShowUrlBanner();
+                          std::string u = GetLocalUrl();
+                          return u.empty() ? std::string("尚未获取到局域网IP") : ("已在屏幕上显示手机控制网址: " + u);
+                      }
+                  );
+
+                  mcp.AddTool(
+                      "self.screen.set_eye_style",
+                      "通过语音改变机器人屏幕大眼睛颜色或切换音乐声波动画。style可选: eyes(灵动大眼睛), spectrum(炫彩彩虹声波); "
+                      "color可选: cyan(天青色), pink(樱花粉), purple(星空紫), gold(暖阳金), green(薄荷绿)。",
+                      PropertyList({
+                          Property("style", kPropertyTypeString),
+                          Property("color", kPropertyTypeString)
+                      }),
+                      [this](const PropertyList& props) -> ReturnValue {
+                          std::string st = props["style"].value<std::string>();
+                          std::string cl = props["color"].value<std::string>();
+                          if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(50)) == pdPASS) {
+                              if (st.find("spec") != std::string::npos || st.find("波") != std::string::npos || st.find("音乐") != std::string::npos) {
+                                  chat_skin_ = 1;
+                              } else {
+                                  chat_skin_ = 0;
+                              }
+                              if (cl.find("pink") != std::string::npos || cl.find("粉") != std::string::npos) eye_hex_ = 0xFF6B9E;
+                              else if (cl.find("purp") != std::string::npos || cl.find("紫") != std::string::npos) eye_hex_ = 0xC084FC;
+                              else if (cl.find("gold") != std::string::npos || cl.find("yellow") != std::string::npos || cl.find("金") != std::string::npos || cl.find("黄") != std::string::npos) eye_hex_ = 0xFACC15;
+                              else if (cl.find("green") != std::string::npos || cl.find("绿") != std::string::npos) eye_hex_ = 0x4ADE80;
+                              else if (!cl.empty()) eye_hex_ = 0x38BDF8;
+                              xSemaphoreGive(mutex_);
+                          }
                           return true;
                       }
                   );
               }
           };
           '''
-          (bdir / 'companion_servos.h').write_text(h_code, encoding='utf-8')
-          
+          h_sub  = r'''
+          class CompanionLcdDisplay : public SpiLcdDisplay {
+          public:
+              using SpiLcdDisplay::SpiLcdDisplay;
+
+              void SetEmotion(const char* emotion) override {
+                  SpiLcdDisplay::SetEmotion(emotion);
+                  CompanionStudio::NotifyEmotion(emotion);
+              }
+
+              void SetChatMessage(const char* role, const char* content) override {
+                  SpiLcdDisplay::SetChatMessage(role, content);
+                  CompanionStudio::NotifyChat(role, content);
+              }
+          };
+          '''
+          (bdir / 'companion_studio.h').write_text(h_core + (h_sub if can_subclass else ''), encoding='utf-8')
+
           cc_path = bdir / 'compact_wifi_board_lcd.cc'
           src = cc_path.read_text(encoding='utf-8')
-          if 'companion_servos.h' not in src:
-              src = src.replace('#include "config.h"', '#include "config.h"\n#include "companion_servos.h"', 1)
-          src = re.sub(r'^([^\n]*LampController[^\n]*)$', r'// \1', src, flags=re.MULTILINE)
+          if 'companion_studio.h' not in src:
+              src = src.replace('#include "config.h"', '#include "config.h"\n#include "companion_studio.h"', 1)
+          src = re.sub(r'(?:static\s+)?LampController\s+\w+\s*\([^;{}]*\)\s*;', '/* LampController disabled */', src)
+          if can_subclass and 'new SpiLcdDisplay(' in src:
+              src = src.replace('new SpiLcdDisplay(', 'new CompanionLcdDisplay(', 1)
+          inj_stmt = 'static CompanionStudio companion_studio([this]() -> Display* { return this->GetDisplay(); });'
           if 'InitializeTools()' in src:
-              src = re.sub(r'(void\s+InitializeTools\s*\(\s*\)\s*\{)', r'\1\n        static CompanionServos companion_servos;', src, count=1)
+              src = re.sub(r'(void\s+InitializeTools\s*\(\s*\)\s*\{)', rf'\1\n        {inj_stmt}', src, count=1)
           else:
-              src = re.sub(r'(CompactWifiBoardLCD\s*\([^)]*\)[^{]*\{)', r'\1\n        static CompanionServos companion_servos;', src, count=1)
+              src = re.sub(r'(CompactWifiBoardLCD\s*\([^)]*\)[^{]*\{)', rf'\1\n        {inj_stmt}', src, count=1)
           cc_path.write_text(src, encoding='utf-8')
-          print('Successfully injected 10-action CompanionServos!')
+          print(f'Injected CompanionStudio cleanly! can_subclass={can_subclass}')
 
-      - name: Build 240x240 LCD + 10-Action Servo Firmware
+      - name: Build 240x240 LCD + Living Face + Mobile Studio Firmware
         shell: bash
         run: |
           git config --global --add safe.directory '*'
@@ -367,5 +1198,5 @@ jobs:
       - name: Upload Ready-to-Flash Firmware
         uses: actions/upload-artifact@v4
         with:
-          name: xiaozhi-10-actions-firmware
+          name: xiaozhi-magic-screen-and-servos
           path: out_firmware/merged-binary.bin
