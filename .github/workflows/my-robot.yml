@@ -267,7 +267,7 @@ jobs:
               void SaveProgress(const std::string& raw_series, int ep) {
                   std::string name = CleanSeriesName(raw_series);
                   if (name.empty()) return;
-                  ep = std::clamp(ep, 1, 9999);
+                  ep = std::clamp(ep, 1, 99999);
                   std::string serialized;
                   {
                       std::lock_guard<std::mutex> lk(ledger_mtx_);
@@ -361,7 +361,7 @@ jobs:
                       }
                   }
                   std::string clean_series = CleanSeriesName(series);
-                  start_ep = std::clamp(start_ep, 1, 9999);
+                  start_ep = std::clamp(start_ep, 1, 99999);
                   if (!clean_series.empty()) {
                       SaveProgress(clean_series, start_ep);
                   }
@@ -421,13 +421,13 @@ jobs:
                       target_idx = 0;
                   }
                   if (target_idx < static_cast<int>(urls.size())) {
-                      int new_ep = std::clamp(base_ep + target_idx, 1, 9999);
+                      int new_ep = std::clamp(base_ep + target_idx, 1, 99999);
                       if (!series.empty()) SaveProgress(series, new_ep);
                       if (msg_out) *msg_out = "已切换至第 " + std::to_string(new_ep) + " 集";
                       return LaunchSession(series, base_ep, target_idx, is_series, std::move(urls), next_api, false, from_mcp);
                   }
                   if (delta > 0 && is_series && !next_api.empty()) {
-                      int next_ep = std::clamp(base_ep + static_cast<int>(urls.size()), 1, 9999);
+                      int next_ep = std::clamp(base_ep + static_cast<int>(urls.size()), 1, 99999);
                       if (!series.empty()) SaveProgress(series, next_ep);
                       if (msg_out) *msg_out = "正在拉取下一批剧集第 " + std::to_string(next_ep) + " 集";
                       return LaunchSession(series, base_ep, static_cast<int>(urls.size()) - 1, is_series, std::move(urls), next_api, true, from_mcp);
@@ -499,7 +499,7 @@ jobs:
                           std::string k = CleanSeriesName(raw.substr(pos, colon - pos));
                           int v = std::atoi(raw.substr(colon + 1, end - colon - 1).c_str());
                           if (!k.empty() && v >= 1) {
-                              ledger_.push_back({k, std::clamp(v, 1, 9999)});
+                              ledger_.push_back({k, std::clamp(v, 1, 99999)});
                           }
                       }
                       if (semi == std::string::npos) break;
@@ -1139,17 +1139,32 @@ jobs:
                       return false;
                   }
 
-                  // 构建多通道容灾候选地址：1.原直链(含跨协议302跟随) -> 2.jsDelivr国内镜像(针对GitHub私有云盘) -> 3.OnRender /proxy 代理兜底
+                  // 构建多通道容灾候选地址：1.原直链(含跨协议302跟随) -> 2.GitHub Raw/jsDelivr加速镜像 -> 3.OnRender /proxy 代理兜底
                   std::vector<std::string> candidates;
                   candidates.push_back(clean_url);
                   const std::string kFastlyPrefix = "https://fastly.jsdelivr.net/gh/";
+                  const std::string kRawGhPrefix = "https://raw.githubusercontent.com/";
+                  const std::string kGhfastPrefix = "https://ghfast.top/https://raw.githubusercontent.com/";
+                  std::string render_origin = ExtractOrigin(sess->next_batch_api);
                   if (clean_url.compare(0, kFastlyPrefix.size(), kFastlyPrefix) == 0) {
                       std::string tail = clean_url.substr(kFastlyPrefix.size());
                       candidates.push_back("https://gcore.jsdelivr.net/gh/" + tail);
                       candidates.push_back("https://testingcf.jsdelivr.net/gh/" + tail);
+                  } else if (clean_url.compare(0, kGhfastPrefix.size(), kGhfastPrefix) == 0) {
+                      std::string raw_gh = clean_url.substr(std::strlen("https://ghfast.top/"));
+                      if (!render_origin.empty()) {
+                          candidates.push_back(render_origin + "/proxy?url=" + UriEncodeComponent(raw_gh));
+                      }
+                      candidates.push_back(raw_gh);
+                  } else if (clean_url.compare(0, kRawGhPrefix.size(), kRawGhPrefix) == 0) {
+                      if (!render_origin.empty()) {
+                          candidates.push_back(render_origin + "/proxy?url=" + UriEncodeComponent(clean_url));
+                      }
+                      candidates.push_back("https://ghfast.top/" + clean_url);
                   }
-                  std::string render_origin = ExtractOrigin(sess->next_batch_api);
-                  if (!render_origin.empty() && clean_url.find("/proxy?url=") == std::string::npos) {
+                  if (!render_origin.empty() && clean_url.find("/proxy?url=") == std::string::npos &&
+                      clean_url.compare(0, kGhfastPrefix.size(), kGhfastPrefix) != 0 &&
+                      clean_url.compare(0, kRawGhPrefix.size(), kRawGhPrefix) != 0) {
                       candidates.push_back(render_origin + "/proxy?url=" + UriEncodeComponent(clean_url));
                   }
 
@@ -1301,7 +1316,7 @@ jobs:
                   int new_start_ep = fallback_ep;
                   const cJSON* j_ep = cJSON_GetObjectItemCaseSensitive(root, "start_ep");
                   if (cJSON_IsNumber(j_ep) && j_ep->valueint >= 1) {
-                      new_start_ep = std::clamp(j_ep->valueint, 1, 9999);
+                      new_start_ep = std::clamp(j_ep->valueint, 1, 99999);
                   }
 
                   std::string pipe_str;
@@ -1375,7 +1390,7 @@ jobs:
                       while (!ShouldAbort(sess.get()) &&
                              sess->cur_idx >= 0 &&
                              sess->cur_idx < static_cast<int>(sess->urls.size())) {
-                          int cur_ep = std::clamp(sess->base_ep + sess->cur_idx, 1, 9999);
+                          int cur_ep = std::clamp(sess->base_ep + sess->cur_idx, 1, 99999);
                           if (!sess->series.empty()) {
                               SaveProgress(sess->series, cur_ep);
                           }
@@ -3689,11 +3704,11 @@ jobs:
                   mcp.AddTool(
                       "self.audio.play_playlist",
                       "启动网络 MP3 故事或儿歌无限连播队列（支持按片名记忆集数与自动续取下一批）。必须传入真实可访问的 MP3 音频流直链（不要传入网页或 m4a 链接）。"
-                      "参数 series: 剧集片名(如 小猪佩奇)；start_ep: 本批起始集数(1~999)；is_series: 是否为连续剧集(true/false)；"
+                      "参数 series: 剧集片名(如 小猪佩奇)；start_ep: 本批起始集数(1~99999)；is_series: 是否为连续剧集(true/false)；"
                       "urls_pipe: 以竖线 | 分隔的多集 http/https MP3 直链；next_batch_api: 当前批次播完后自动拉取下一批的接口地址(无则留空)。",
                       PropertyList({
                           Property("series", kPropertyTypeString, std::string("")),
-                          Property("start_ep", kPropertyTypeInteger, 1, 1, 999),
+                          Property("start_ep", kPropertyTypeInteger, 1, 1, 99999),
                           Property("is_series", kPropertyTypeBoolean, true),
                           Property("urls_pipe", kPropertyTypeString, std::string("")),
                           Property("next_batch_api", kPropertyTypeString, std::string(""))
