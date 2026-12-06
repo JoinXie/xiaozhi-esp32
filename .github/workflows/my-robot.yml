@@ -77,6 +77,8 @@ jobs:
               'CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=24',
               'CONFIG_ESP_WIFI_RX_BA_WIN=6',
               'CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=32',
+              'CONFIG_ESP_TLS_INSECURE=y',
+              'CONFIG_ESP_TLS_SKIP_SERVER_CERT_VERIFY=y',
           ]
           for _b in cfg_data.get('builds', []):
               _arr = _b.setdefault('sdkconfig_append', [])
@@ -173,8 +175,8 @@ jobs:
                   }
 
                   size_t bytes_written = 0;
-                  ESP_ERROR_CHECK(i2s_channel_write(tx_handle_, tx_buf_.data(), static_cast<size_t>(samples) * sizeof(int32_t),
-                                                    &bytes_written, portMAX_DELAY));
+                  i2s_channel_write(tx_handle_, tx_buf_.data(), static_cast<size_t>(samples) * sizeof(int32_t),
+                                    &bytes_written, pdMS_TO_TICKS(1000));
                   return static_cast<int>(bytes_written / sizeof(int32_t));
               }
 
@@ -202,6 +204,8 @@ jobs:
                   std::atomic<bool> stop{false};
                   std::atomic<bool> finished{false};
                   std::atomic<bool> armed_interrupt{false};
+                  bool from_mcp = false;
+                  int64_t launch_us = 0;
                   std::string series;
                   bool is_series = false;
                   int base_ep = 1;
@@ -214,6 +218,11 @@ jobs:
               static CompanionAudioStreamer& GetInstance() {
                   static CompanionAudioStreamer inst;
                   return inst;
+              }
+
+              void SetUiCallback(std::function<void(const std::string&)> cb) {
+                  std::lock_guard<std::mutex> lk(state_mtx_);
+                  ui_cb_ = std::move(cb);
               }
 
               // ---- NVS 集数记忆账本（最多 20 部，格式：小猪佩奇:3;拉布拉多警长:5） ----
@@ -282,43 +291,78 @@ jobs:
                   s.SetString("ledger", "");
               }
 
+              // ---- URL 清洗与中文/空格自动百分号转义（防止 ESP-IDF http_parser 遇到原始中文直接返回 nullptr） ----
+              static std::string SanitizeAndEncodeUrl(const std::string& raw) {
+                  size_t a = 0;
+                  while (a < raw.size() && (static_cast<unsigned char>(raw[a]) <= 0x20 || raw[a] == '"' || raw[a] == '\'')) ++a;
+                  size_t b = raw.size();
+                  while (b > a && (static_cast<unsigned char>(raw[b - 1]) <= 0x20 || raw[b - 1] == '"' || raw[b - 1] == '\'')) --b;
+                  if (b <= a) return "";
+                  std::string sub = raw.substr(a, b - a);
+                  if (sub.compare(0, 7, "http://") != 0 && sub.compare(0, 8, "https://") != 0) {
+                      return "";
+                  }
+                  static const char kHex[] = "0123456789ABCDEF";
+                  std::string out;
+                  out.reserve(sub.size() + 16);
+                  for (size_t i = 0; i < sub.size(); ++i) {
+                      unsigned char c = static_cast<unsigned char>(sub[i]);
+                      if (c < 0x20) continue;
+                      if (c == 0x20 || c >= 0x7F || c == '"' || c == '<' || c == '>' ||
+                          c == '\\' || c == '^' || c == '`' || c == '{' || c == '|' || c == '}') {
+                          out.push_back('%');
+                          out.push_back(kHex[(c >> 4) & 0x0F]);
+                          out.push_back(kHex[c & 0x0F]);
+                      } else {
+                          out.push_back(static_cast<char>(c));
+                      }
+                  }
+                  return out;
+              }
+
               // ---- 播放控制接口 ----
               static std::vector<std::string> SplitPipeUrls(const std::string& pipe_str) {
                   std::vector<std::string> out;
                   size_t pos = 0;
                   while (pos < pipe_str.size()) {
-                      size_t bar = pipe_str.find('|', pos);
-                      size_t end = (bar == std::string::npos) ? pipe_str.size() : bar;
-                      size_t a = pos;
-                      while (a < end && (pipe_str[a] == ' ' || pipe_str[a] == '\r' || pipe_str[a] == '\n' || pipe_str[a] == '\t')) ++a;
-                      size_t b = end;
-                      while (b > a && (pipe_str[b - 1] == ' ' || pipe_str[b - 1] == '\r' || pipe_str[b - 1] == '\n' || pipe_str[b - 1] == '\t')) --b;
-                      if (b > a) {
-                          std::string u = pipe_str.substr(a, b - a);
-                          if (u.find("http://") == 0 || u.find("https://") == 0) {
-                              out.push_back(std::move(u));
+                      size_t sep = pipe_str.find_first_of("|\r\n", pos);
+                      size_t end = (sep == std::string::npos) ? pipe_str.size() : sep;
+                      if (end > pos) {
+                          std::string clean = SanitizeAndEncodeUrl(pipe_str.substr(pos, end - pos));
+                          if (!clean.empty()) {
+                              out.push_back(std::move(clean));
                           }
                       }
-                      if (bar == std::string::npos) break;
-                      pos = bar + 1;
+                      if (sep == std::string::npos) break;
+                      pos = sep + 1;
                   }
                   return out;
               }
 
               bool StartPlaylist(const std::string& series, int start_ep, bool is_series,
-                                 const std::string& urls_pipe, const std::string& next_batch_api) {
+                                 const std::string& urls_pipe, const std::string& next_batch_api,
+                                 bool from_mcp = true) {
                   auto urls = SplitPipeUrls(urls_pipe);
-                  if (urls.empty()) return false;
+                  std::string clean_next_api = SanitizeAndEncodeUrl(next_batch_api);
+                  bool fetch_now = false;
+                  if (urls.empty()) {
+                      if (!clean_next_api.empty()) {
+                          fetch_now = true;
+                      } else {
+                          SetDiag("点播失败：未提供有效的 http/https 音频直链", true);
+                          return false;
+                      }
+                  }
                   std::string clean_series = CleanSeriesName(series);
                   start_ep = std::clamp(start_ep, 1, 9999);
                   if (!clean_series.empty()) {
                       SaveProgress(clean_series, start_ep);
                   }
-                  return LaunchSession(clean_series, start_ep, 0, is_series, std::move(urls), next_batch_api, false);
+                  return LaunchSession(clean_series, start_ep, 0, is_series, std::move(urls), clean_next_api, fetch_now, from_mcp);
               }
 
-              bool PlaySingleUrl(const std::string& url) {
-                  return StartPlaylist("", 1, false, url, "");
+              bool PlaySingleUrl(const std::string& url, bool from_mcp = true) {
+                  return StartPlaylist("", 1, false, url, "", from_mcp);
               }
 
               void StopStream(bool wait_short = false) {
@@ -341,12 +385,13 @@ jobs:
               bool StopIfPlaying() {
                   if (!playing_.load()) return false;
                   StopStream(false);
+                  SetDiag("已手动停止音频播放", false);
                   return true;
               }
 
               bool IsPlaying() const { return playing_.load(); }
 
-              bool StepEpisode(int delta, std::string* msg_out = nullptr) {
+              bool StepEpisode(int delta, std::string* msg_out = nullptr, bool from_mcp = true) {
                   std::string series, next_api;
                   bool is_series = false;
                   int base_ep = 1, cur_idx = 0;
@@ -372,30 +417,31 @@ jobs:
                       int new_ep = std::clamp(base_ep + target_idx, 1, 9999);
                       if (!series.empty()) SaveProgress(series, new_ep);
                       if (msg_out) *msg_out = "已切换至第 " + std::to_string(new_ep) + " 集";
-                      return LaunchSession(series, base_ep, target_idx, is_series, std::move(urls), next_api, false);
+                      return LaunchSession(series, base_ep, target_idx, is_series, std::move(urls), next_api, false, from_mcp);
                   }
                   if (delta > 0 && is_series && !next_api.empty()) {
                       int next_ep = std::clamp(base_ep + static_cast<int>(urls.size()), 1, 9999);
                       if (!series.empty()) SaveProgress(series, next_ep);
                       if (msg_out) *msg_out = "正在拉取下一批剧集第 " + std::to_string(next_ep) + " 集";
-                      return LaunchSession(series, base_ep, static_cast<int>(urls.size()) - 1, is_series, std::move(urls), next_api, true);
+                      return LaunchSession(series, base_ep, static_cast<int>(urls.size()) - 1, is_series, std::move(urls), next_api, true, from_mcp);
                   }
                   if (msg_out) *msg_out = "已经是当前列表最后一集啦";
                   return false;
               }
 
-              void GetPlaybackStatus(bool& playing, std::string& series, int& cur_ep) const {
+              void GetPlaybackStatus(bool& playing, std::string& series, int& cur_ep, std::string* diag_out = nullptr) const {
                   playing = playing_.load();
                   std::lock_guard<std::mutex> lk(state_mtx_);
                   series = last_series_;
                   cur_ep = std::max(1, last_base_ep_ + last_cur_idx_);
+                  if (diag_out) *diag_out = diag_msg_;
               }
 
               std::string GetStatusBanner() const {
                   bool pl = false;
                   std::string sr;
                   int ep = 1;
-                  GetPlaybackStatus(pl, sr, ep);
+                  GetPlaybackStatus(pl, sr, ep, nullptr);
                   if (!pl) return "";
                   if (sr.empty()) return "正在播放网络音频…";
                   return "正在播放: " + sr + " · 第" + std::to_string(ep) + "集";
@@ -407,6 +453,8 @@ jobs:
               std::mutex playback_hw_mtx_;
               std::shared_ptr<StreamSession> active_sess_;
               std::atomic<bool> playing_{false};
+              std::function<void(const std::string&)> ui_cb_;
+              std::string diag_msg_ = "等待点播（尚未收到云端 MP3 链接）";
 
               std::string last_series_;
               bool last_is_series_ = false;
@@ -418,6 +466,16 @@ jobs:
               std::mutex ledger_mtx_;
               bool ledger_loaded_ = false;
               std::vector<std::pair<std::string, int>> ledger_;
+
+              void SetDiag(const std::string& msg, bool notify_screen) {
+                  std::function<void(const std::string&)> cb;
+                  {
+                      std::lock_guard<std::mutex> lk(state_mtx_);
+                      diag_msg_ = msg;
+                      if (notify_screen) cb = ui_cb_;
+                  }
+                  if (cb) cb(msg);
+              }
 
               void EnsureLedgerLoadedLocked() {
                   if (ledger_loaded_) return;
@@ -451,12 +509,32 @@ jobs:
                   return out;
               }
 
+              static void ForceReturnToIdle() {
+                  Application::GetInstance().Schedule([]() {
+                      auto& a = Application::GetInstance();
+                      auto st = a.GetDeviceState();
+                      if (st == kDeviceStateSpeaking) {
+                          a.AbortSpeaking(kAbortReasonNone);
+                      }
+                      if (a.GetDeviceState() == kDeviceStateListening) {
+                          a.StopListening(); // 兼容 WebSocket 与 MQTT 双协议，发送 stop listening 并立即切回 Idle
+                      }
+                      st = a.GetDeviceState();
+                      if (st != kDeviceStateIdle && st != kDeviceStateConnecting && st != kDeviceStateUpgrading) {
+                          a.SetDeviceState(kDeviceStateIdle);
+                      }
+                  });
+              }
+
               bool LaunchSession(const std::string& series, int base_ep, int start_idx, bool is_series,
-                                 std::vector<std::string>&& urls, const std::string& next_api, bool fetch_next_now) {
+                                 std::vector<std::string>&& urls, const std::string& next_api,
+                                 bool fetch_next_now, bool from_mcp) {
                   std::lock_guard<std::mutex> launch_lk(launch_mtx_);
                   StopStream(true);
 
                   auto sess = std::make_shared<StreamSession>();
+                  sess->from_mcp = from_mcp;
+                  sess->launch_us = esp_timer_get_time();
                   sess->series = series;
                   sess->is_series = is_series;
                   sess->base_ep = base_ep;
@@ -474,15 +552,17 @@ jobs:
                       last_cur_idx_ = sess->cur_idx;
                       last_urls_ = sess->urls;
                       last_next_api_ = sess->next_batch_api;
+                      diag_msg_ = from_mcp ? "已收到云端播放指令，等待语音报幕结束…" : "正在准备连接网络音频流…";
                       playing_.store(true);
                   }
 
                   auto* heap_ref = new std::shared_ptr<StreamSession>(sess);
-                  BaseType_t ok = xTaskCreate(&CompanionAudioStreamer::StreamTaskEntry, "comp_mp3", 8192, heap_ref, 4, nullptr);
+                  BaseType_t ok = xTaskCreate(&CompanionAudioStreamer::StreamTaskEntry, "comp_mp3", 12288, heap_ref, 4, nullptr);
                   if (ok != pdPASS) {
                       delete heap_ref;
                       sess->finished.store(true);
                       playing_.store(false);
+                      SetDiag("启动播放任务失败：内存不足", true);
                       return false;
                   }
                   return true;
@@ -490,12 +570,38 @@ jobs:
 
               static bool ShouldAbort(StreamSession* sess) {
                   if (sess->stop.load()) return true;
-                  if (sess->armed_interrupt.load()) {
-                      auto st = Application::GetInstance().GetDeviceState();
-                      if (st == kDeviceStateConnecting || st == kDeviceStateListening || st == kDeviceStateSpeaking) {
-                          sess->stop.store(true);
-                          return true;
+                  if (!sess->armed_interrupt.load()) return false;
+                  auto& app = Application::GetInstance();
+                  auto st = app.GetDeviceState();
+                  if (st == kDeviceStateIdle) return false;
+                  // 用户喊唤醒词“你好小智”会经 Connecting -> Listening，立刻让出音频通道
+                  if (st == kDeviceStateConnecting || st == kDeviceStateListening ||
+                      st == kDeviceStateUpgrading || st == kDeviceStateActivating ||
+                      st == kDeviceStateWifiConfiguring) {
+                      sess->stop.store(true);
+                      return true;
+                  }
+                  if (st == kDeviceStateSpeaking) {
+                      // 若 MCP 调用后 18 秒内云端慢速大模型才下发尾句 TTS (Idle -> Speaking)，暂停让路播完后继续放歌，防止误自杀
+                      if (sess->from_mcp && (esp_timer_get_time() - sess->launch_us) < 18000000LL) {
+                          int waited = 0;
+                          while (!sess->stop.load() && waited < 18000 &&
+                                 (app.GetDeviceState() == kDeviceStateSpeaking || !app.GetAudioService().IsPlaybackIdle())) {
+                              vTaskDelay(pdMS_TO_TICKS(50));
+                              waited += 50;
+                          }
+                          if (!sess->stop.load()) {
+                              ForceReturnToIdle();
+                              for (int i = 0; i < 20 && !sess->stop.load() && app.GetDeviceState() != kDeviceStateIdle; ++i) {
+                                  vTaskDelay(pdMS_TO_TICKS(40));
+                              }
+                              AudioCodec* codec = Board::GetInstance().GetAudioCodec();
+                              if (codec && !codec->output_enabled()) codec->EnableOutput(true);
+                          }
+                          return sess->stop.load();
                       }
+                      sess->stop.store(true);
+                      return true;
                   }
                   return false;
               }
@@ -510,42 +616,45 @@ jobs:
                   return !ShouldAbort(sess);
               }
 
-              // 防开头抢话叠音：等待大模型提示语播完回到空闲，并在 AutoStop 对话下主动收起麦克风聆听以防自激打断
+              // 防开头抢话叠音：等待大模型提示语播完，并通过 StopListening 安全切回 Idle（修复 WebSocket 下 ToggleChatState 不回 Idle 导致自杀）
               __attribute__((noinline)) void WaitTtsAndPrepareIdle(StreamSession* sess) {
                   auto& app = Application::GetInstance();
-                  bool saw_speaking = false;
-                  int waited_ms = 0;
-                  while (waited_ms < 2500 && !sess->stop.load()) {
-                      auto st = app.GetDeviceState();
-                      bool pb_idle = app.GetAudioService().IsPlaybackIdle();
-                      if (st == kDeviceStateSpeaking || !pb_idle) {
-                          saw_speaking = true;
-                      } else if (saw_speaking) {
-                          break;
-                      } else if (st == kDeviceStateIdle && pb_idle && waited_ms >= 350) {
-                          break;
+                  if (sess->from_mcp) {
+                      bool saw_speaking = false;
+                      int waited_ms = 0;
+                      while (waited_ms < 5500 && !sess->stop.load()) {
+                          auto st = app.GetDeviceState();
+                          bool pb_idle = app.GetAudioService().IsPlaybackIdle();
+                          if (st == kDeviceStateSpeaking || !pb_idle) {
+                              saw_speaking = true;
+                              break;
+                          }
+                          if (st == kDeviceStateIdle && pb_idle && waited_ms >= 450) {
+                              break;
+                          }
+                          vTaskDelay(pdMS_TO_TICKS(50));
+                          waited_ms += 50;
                       }
-                      vTaskDelay(pdMS_TO_TICKS(50));
-                      waited_ms += 50;
-                  }
-                  // 若 2500ms 时提示语仍在播报后半句，额外等待其自然落音（上限再等 2500ms）
-                  int extra_ms = 0;
-                  while (!sess->stop.load() && extra_ms < 2500 &&
-                         (app.GetDeviceState() == kDeviceStateSpeaking || !app.GetAudioService().IsPlaybackIdle())) {
-                      vTaskDelay(pdMS_TO_TICKS(50));
-                      extra_ms += 50;
+                      if (saw_speaking) {
+                          int speak_ms = 0;
+                          int quiet_ticks = 0;
+                          while (!sess->stop.load() && speak_ms < 20000) {
+                              bool busy = (app.GetDeviceState() == kDeviceStateSpeaking || !app.GetAudioService().IsPlaybackIdle());
+                              if (!busy) {
+                                  if (++quiet_ticks >= 5) break; // 连续 250ms 落音确认，防止多句间歇截断
+                              } else {
+                                  quiet_ticks = 0;
+                              }
+                              vTaskDelay(pdMS_TO_TICKS(50));
+                              speak_ms += 50;
+                          }
+                      }
                   }
                   if (sess->stop.load()) return;
 
-                  // AutoStop 模式下 TTS 结束会自动进入 Listening，需收起本轮云端拾音回退到 Idle（保留本地唤醒词“你好小智”）
-                  if (app.GetDeviceState() == kDeviceStateListening) {
-                      app.Schedule([]() {
-                          auto& a = Application::GetInstance();
-                          if (a.GetDeviceState() == kDeviceStateListening) {
-                              a.ToggleChatState();
-                          }
-                      });
-                      for (int i = 0; i < 16 && !sess->stop.load() && app.GetDeviceState() != kDeviceStateIdle; ++i) {
+                  if (app.GetDeviceState() != kDeviceStateIdle) {
+                      ForceReturnToIdle();
+                      for (int i = 0; i < 25 && !sess->stop.load() && app.GetDeviceState() != kDeviceStateIdle; ++i) {
                           vTaskDelay(pdMS_TO_TICKS(40));
                       }
                   }
@@ -571,6 +680,9 @@ jobs:
                   int16_t resample_prev = 0;
                   bool resample_has_prev = false;
                   int decoded_frames = 0;
+                  size_t total_rx_bytes = 0;
+                  uint8_t head_peek[16] = {};
+                  size_t head_peek_len = 0;
               };
 
               static bool DrainMp3Frames(HttpStreamCtx* c, bool flush_all) {
@@ -650,7 +762,9 @@ jobs:
                               if (!c->codec->output_enabled()) c->codec->EnableOutput(true);
                               c->io_vec.assign(c->ws->out_pcm, c->ws->out_pcm + out_n);
                               c->codec->OutputData(c->io_vec);
-                              ++c->decoded_frames;
+                              if (++c->decoded_frames == 1 && c->owner) {
+                                  c->owner->SetDiag("正在解码出声 (" + std::to_string(info.hz) + "Hz -> " + std::to_string(dst_hz) + "Hz)", false);
+                              }
                           }
                       }
                   }
@@ -669,6 +783,12 @@ jobs:
                   }
                   const uint8_t* p = static_cast<const uint8_t*>(evt->data);
                   size_t rem = static_cast<size_t>(evt->data_len);
+                  if (c->head_peek_len < sizeof(c->head_peek)) {
+                      size_t pk = std::min(rem, sizeof(c->head_peek) - c->head_peek_len);
+                      std::memcpy(c->head_peek + c->head_peek_len, p, pk);
+                      c->head_peek_len += pk;
+                  }
+                  c->total_rx_bytes += rem;
                   while (rem > 0) {
                       if (ShouldAbort(c->sess)) return ESP_FAIL;
                       size_t space = kStreamInBufBytes - c->in_filled;
@@ -690,47 +810,107 @@ jobs:
                   return ESP_OK;
               }
 
+              __attribute__((noinline)) void RunHttpAttempt(const std::string& clean_url, HttpStreamCtx* ctx,
+                                                            bool skip_cert, esp_err_t& out_err, int& out_sc) {
+                  out_err = ESP_FAIL;
+                  out_sc = 0;
+                  ctx->in_filled = 0;
+                  ctx->id3_checked = false;
+                  ctx->id3_skip_rem = 0;
+                  ctx->resample_pos_q16 = 0;
+                  ctx->resample_prev = 0;
+                  ctx->resample_has_prev = false;
+                  ctx->decoded_frames = 0;
+                  ctx->total_rx_bytes = 0;
+                  ctx->head_peek_len = 0;
+                  mp3dec_init(&ctx->ws->mp3d);
+
+                  esp_http_client_config_t cfg = {};
+                  cfg.url = clean_url.c_str();
+                  cfg.method = HTTP_METHOD_GET;
+                  cfg.timeout_ms = 12000;
+                  cfg.max_redirection_count = 5;
+                  cfg.buffer_size = 4096;
+                  cfg.buffer_size_tx = 2048;
+                  cfg.user_agent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148";
+                  if (!skip_cert) {
+                      cfg.crt_bundle_attach = esp_crt_bundle_attach;
+                  } else {
+                      cfg.crt_bundle_attach = nullptr;
+                      cfg.skip_cert_common_name_check = true;
+                  }
+                  cfg.event_handler = &CompanionAudioStreamer::OnHttpStreamEvent;
+                  cfg.user_data = ctx;
+
+                  esp_http_client_handle_t client = esp_http_client_init(&cfg);
+                  if (!client) return;
+                  esp_http_client_set_header(client, "Accept", "*/*");
+                  esp_http_client_set_header(client, "Accept-Encoding", "identity");
+
+                  out_err = esp_http_client_perform(client);
+                  out_sc = esp_http_client_get_status_code(client);
+                  esp_http_client_cleanup(client);
+              }
+
               __attribute__((noinline)) bool StreamOneEpisode(StreamSession* sess, StreamPsramWorkspace* ws,
                                                               const std::string& url, bool& natural_eof) {
                   natural_eof = false;
                   AudioCodec* codec = Board::GetInstance().GetAudioCodec();
                   if (!codec || ShouldAbort(sess)) return false;
 
+                  std::string clean_url = SanitizeAndEncodeUrl(url);
+                  if (clean_url.empty()) {
+                      SetDiag("播放失败：音频 URL 格式无效", true);
+                      return false;
+                  }
+
+                  SetDiag("正在连接音频服务器拉流…", false);
                   std::unique_ptr<HttpStreamCtx> ctx(new HttpStreamCtx());
                   ctx->owner = this;
                   ctx->sess = sess;
                   ctx->ws = ws;
                   ctx->codec = codec;
                   ctx->io_vec.reserve(2048);
-                  mp3dec_init(&ws->mp3d);
 
-                  esp_http_client_config_t cfg = {};
-                  cfg.url = url.c_str();
-                  cfg.method = HTTP_METHOD_GET;
-                  cfg.timeout_ms = 10000;
-                  cfg.max_redirection_count = 5;
-                  cfg.buffer_size = 4096;
-                  cfg.buffer_size_tx = 2048;
-                  cfg.user_agent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148";
-                  cfg.crt_bundle_attach = esp_crt_bundle_attach;
-                  cfg.event_handler = &CompanionAudioStreamer::OnHttpStreamEvent;
-                  cfg.user_data = ctx.get();
+                  esp_err_t err = ESP_FAIL;
+                  int sc = 0;
+                  RunHttpAttempt(clean_url, ctx.get(), false, err, sc);
+                  // 若首次标准根证书握手失败（国内部分音频 CDN 或自建源证书链不全），自动降级跳过证书强校验重试一次
+                  if (ctx->decoded_frames == 0 && sc <= 0 && !ShouldAbort(sess)) {
+                      RunHttpAttempt(clean_url, ctx.get(), true, err, sc);
+                  }
 
-                  esp_http_client_handle_t client = esp_http_client_init(&cfg);
-                  if (!client) return false;
-                  esp_http_client_set_header(client, "Accept", "*/*");
+                  if (ShouldAbort(sess)) return false;
 
-                  esp_err_t err = esp_http_client_perform(client);
-                  int sc = esp_http_client_get_status_code(client);
-                  esp_http_client_cleanup(client);
-
-                  if (err == ESP_OK && (sc == 200 || sc == 206) && !ShouldAbort(sess)) {
+                  if ((sc == 200 || sc == 206)) {
                       DrainMp3Frames(ctx.get(), true);
                       if (!ShouldAbort(sess) && ctx->decoded_frames > 0) {
-                          natural_eof = true;
+                          if (err == ESP_OK) {
+                              natural_eof = true;
+                              SetDiag("本集播放完毕", false);
+                          }
+                          return natural_eof;
                       }
+                      // 收到 200 响应体却解不出任何 MP3 帧：精准识别是否误传了 m4a/AAC/Ogg/网页
+                      const uint8_t* h = ctx->head_peek;
+                      if (ctx->head_peek_len >= 8 && h[4] == 'f' && h[5] == 't' && h[6] == 'y' && h[7] == 'p') {
+                          SetDiag("无法出声：链接返回的是 m4a/AAC 格式，需提供 MP3 直链", true);
+                      } else if (ctx->head_peek_len >= 4 && h[0] == 'O' && h[1] == 'g' && h[2] == 'g' && h[3] == 'S') {
+                          SetDiag("无法出声：链接返回的是 Ogg 格式，需提供 MP3 直链", true);
+                      } else if (ctx->head_peek_len >= 2 && (h[0] == '<' || h[0] == '{')) {
+                          SetDiag("无法出声：链接返回了网页或接口报错，不是 MP3 音频流", true);
+                      } else {
+                          SetDiag("无法出声：未解析到有效 MP3 帧 (已收 " + std::to_string(ctx->total_rx_bytes) + " 字节)", true);
+                      }
+                      return false;
                   }
-                  return natural_eof;
+
+                  if (sc > 0) {
+                      SetDiag("拉取音频失败：HTTP 状态码 " + std::to_string(sc) + "（链接已过期或需防盗链鉴权）", true);
+                  } else {
+                      SetDiag("拉取音频失败：无法连接音频服务器（DNS/TLS 超时）", true);
+                  }
+                  return false;
               }
 
               struct ApiBufCtx {
@@ -759,27 +939,42 @@ jobs:
 
               // 批次播尽后请求 next_batch_api 拉取下一批 5 集 JSON（start_ep / urls_pipe / next_batch_api）
               __attribute__((noinline)) bool FetchNextBatch(StreamSession* sess, StreamPsramWorkspace* ws, int fallback_ep) {
-                  if (sess->next_batch_api.empty() || ShouldAbort(sess)) return false;
-                  ws->api_resp[0] = '\0';
+                  std::string clean_api = SanitizeAndEncodeUrl(sess->next_batch_api);
+                  if (clean_api.empty() || ShouldAbort(sess)) return false;
+
+                  esp_err_t err = ESP_FAIL;
+                  int sc = 0;
                   ApiBufCtx actx{sess, ws->api_resp, sizeof(ws->api_resp), 0};
 
-                  esp_http_client_config_t cfg = {};
-                  cfg.url = sess->next_batch_api.c_str();
-                  cfg.method = HTTP_METHOD_GET;
-                  cfg.timeout_ms = 10000;
-                  cfg.max_redirection_count = 5;
-                  cfg.buffer_size = 2048;
-                  cfg.buffer_size_tx = 1024;
-                  cfg.user_agent = "Mozilla/5.0 (XiaoZhi-Companion)";
-                  cfg.crt_bundle_attach = esp_crt_bundle_attach;
-                  cfg.event_handler = &CompanionAudioStreamer::OnApiHttpEvent;
-                  cfg.user_data = &actx;
+                  for (int attempt = 0; attempt < 2 && !ShouldAbort(sess); ++attempt) {
+                      ws->api_resp[0] = '\0';
+                      actx.len = 0;
+                      esp_http_client_config_t cfg = {};
+                      cfg.url = clean_api.c_str();
+                      cfg.method = HTTP_METHOD_GET;
+                      cfg.timeout_ms = 10000;
+                      cfg.max_redirection_count = 5;
+                      cfg.buffer_size = 2048;
+                      cfg.buffer_size_tx = 1024;
+                      cfg.user_agent = "Mozilla/5.0 (XiaoZhi-Companion)";
+                      if (attempt == 0) {
+                          cfg.crt_bundle_attach = esp_crt_bundle_attach;
+                      } else {
+                          cfg.crt_bundle_attach = nullptr;
+                          cfg.skip_cert_common_name_check = true;
+                      }
+                      cfg.event_handler = &CompanionAudioStreamer::OnApiHttpEvent;
+                      cfg.user_data = &actx;
 
-                  esp_http_client_handle_t client = esp_http_client_init(&cfg);
-                  if (!client) return false;
-                  esp_err_t err = esp_http_client_perform(client);
-                  int sc = esp_http_client_get_status_code(client);
-                  esp_http_client_cleanup(client);
+                      esp_http_client_handle_t client = esp_http_client_init(&cfg);
+                      if (!client) break;
+                      esp_http_client_set_header(client, "Accept", "application/json, */*");
+                      esp_http_client_set_header(client, "Accept-Encoding", "identity");
+                      err = esp_http_client_perform(client);
+                      sc = esp_http_client_get_status_code(client);
+                      esp_http_client_cleanup(client);
+                      if (sc > 0) break;
+                  }
 
                   if (err != ESP_OK || sc != 200 || actx.len == 0 || ShouldAbort(sess)) return false;
 
@@ -812,7 +1007,7 @@ jobs:
                   std::string new_next_api;
                   const cJSON* j_next = cJSON_GetObjectItemCaseSensitive(root, "next_batch_api");
                   if (cJSON_IsString(j_next) && j_next->valuestring) {
-                      new_next_api = j_next->valuestring;
+                      new_next_api = SanitizeAndEncodeUrl(j_next->valuestring);
                   }
                   cJSON_Delete(root);
 
@@ -1012,6 +1207,9 @@ jobs:
                   if (front_buf_) std::memset(front_buf_, 0, kFrameBytes);
 
                   ActivePtr() = this;
+                  CompanionAudioStreamer::GetInstance().SetUiCallback([this](const std::string& msg) {
+                      SetSubtitleStr("system", msg.c_str());
+                  });
                   InitScreenGuard();
                   LoadAllCustomSlots();
                   InitServoPwm();
@@ -1979,16 +2177,22 @@ jobs:
 
             <!-- 常驻故事与音乐连播控制卡片 -->
             <section class="panel" style="padding:13px 14px" aria-label="故事连播控制">
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px">
                 <h2 style="margin:0;font-size:15px">故事与音乐连播</h2>
                 <span id="audioState" style="font-size:12px;font-weight:600;color:var(--accent-ink);max-width:62%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">空闲待播</span>
               </div>
+              <div id="audioDiag" style="font-size:12px;color:var(--muted);margin-bottom:10px;line-height:1.4">等待点播（尚未收到云端 MP3 链接）</div>
               <div class="subtabs" style="margin-bottom:0">
                 <button class="subtab" onclick="audioCmd('prev')">上一集</button>
                 <button class="subtab" onclick="audioCmd('stop')">停止播放</button>
                 <button class="subtab" onclick="audioCmd('next')">下一集</button>
                 <button class="subtab" onclick="audioCmd('clear_mem')">清空记忆</button>
               </div>
+              <details class="fold" style="margin-top:10px">
+                <summary>粘贴 MP3 直链试播（自检喇叭与解码）</summary>
+                <input type="url" id="testMp3Url" placeholder="https://.../xxx.mp3 音频直链" aria-label="MP3测试直链">
+                <button class="btn btn-accent" style="margin-top:8px" onclick="playTestUrl()">立即在机器人上试播</button>
+              </details>
             </section>
 
             <!-- 页面 1：屏幕装扮 -->
@@ -2373,6 +2577,11 @@ jobs:
                 aEl.style.color='var(--muted)';
               }
             }
+            if(typeof j.diag==='string' && j.diag){
+              const dEl=document.getElementById('audioDiag');
+              dEl.innerText=j.diag;
+              dEl.style.color=(j.diag.indexOf('失败')>=0||j.diag.indexOf('无法出声')>=0)?'var(--err)':(j.playing===1?'var(--ok)':'var(--muted)');
+            }
             if(typeof j.has_custom==='number')hasCustom=(j.has_custom===1);
             if(typeof j.mode==='number'){curMode=j.mode;updateModePills();}
             if(typeof j.keep_chat==='number')document.getElementById('lk0').checked=(j.keep_chat===1);
@@ -2393,6 +2602,15 @@ jobs:
               tip(txt||'操作成功');
               loadSys(true);
             }catch(e){tip('音频控制请求失败');}
+          }
+          async function playTestUrl(){
+            const u=(document.getElementById('testMp3Url').value||'').trim();
+            if(!u||(!u.startsWith('http://')&&!u.startsWith('https://'))){tip('请粘贴以 http:// 或 https:// 开头的 MP3 链接');return;}
+            try{
+              const r=await postSafe('/api/audio?cmd=play',u,6000);
+              tip((await r.text())||'已提交试播');
+              setTimeout(()=>loadSys(true),600);
+            }catch(e){tip('试播请求失败');}
           }
           setInterval(()=>{if(document.visibilityState==='visible')loadSys(true);},3500);
           async function setVol(v){try{const r=await postSafe('/api/sys?vol='+v,null,6000);showSys(await r.json());tip('音量已设为 '+v+'%');}catch(e){tip('音量设置失败');}}
@@ -2749,21 +2967,21 @@ jobs:
                       xSemaphoreGive(self->mutex_);
                   }
                   bool playing = false;
-                  std::string series;
+                  std::string series, diag;
                   int cur_ep = 1;
-                  CompanionAudioStreamer::GetInstance().GetPlaybackStatus(playing, series, cur_ep);
+                  CompanionAudioStreamer::GetInstance().GetPlaybackStatus(playing, series, cur_ep, &diag);
 
                   char head[192];
                   std::snprintf(head, sizeof(head),
                                 "{\"vol\":%d,\"sleep\":%d,\"floor\":%d,\"mode\":%d,\"color\":%u,\"has_custom\":%d,\"keep_chat\":%d,\"playing\":%d,\"ep\":%d,\"series\":\"",
                                 vol, sleep_sec, floor_lv, mode, static_cast<unsigned>(color), has_custom, keep_chat,
                                 playing ? 1 : 0, cur_ep);
-                  std::string body = std::string(head) + JsonEscape(series) + "\"}";
+                  std::string body = std::string(head) + JsonEscape(series) + "\",\"diag\":\"" + JsonEscape(diag) + "\"}";
                   httpd_resp_set_type(req, "application/json");
                   return httpd_resp_send(req, body.c_str(), HTTPD_RESP_USE_STRLEN);
               }
 
-              // POST /api/audio?cmd=stop|prev|next|clear_mem
+              // POST /api/audio?cmd=stop|prev|next|clear_mem|play
               static esp_err_t HttpAudioHandler(httpd_req_t* req) {
                   WakeFromReq(req);
                   char q[64] = {};
@@ -2776,12 +2994,19 @@ jobs:
                               streamer.StopStream(false);
                               reply = "已停止当前音频播放";
                           } else if (std::strcmp(cmd, "prev") == 0) {
-                              streamer.StepEpisode(-1, &reply);
+                              streamer.StepEpisode(-1, &reply, false);
                           } else if (std::strcmp(cmd, "next") == 0) {
-                              streamer.StepEpisode(1, &reply);
+                              streamer.StepEpisode(1, &reply, false);
                           } else if (std::strcmp(cmd, "clear_mem") == 0) {
                               streamer.ClearAllProgress();
                               reply = "已清空全部故事集数记忆账本";
+                          } else if (std::strcmp(cmd, "play") == 0) {
+                              std::string u;
+                              if (ReadBodyAll(req, u) && streamer.PlaySingleUrl(u, false)) {
+                                  reply = "正在连接并解码试播该 MP3 链接…";
+                              } else {
+                                  reply = "无效的 http/https 音频链接";
+                              }
                           }
                       }
                   }
@@ -3109,14 +3334,14 @@ jobs:
 
                   mcp.AddTool(
                       "self.audio.play_playlist",
-                      "启动网络 MP3 故事或儿歌无限连播队列（支持按片名记忆集数与自动续取下一批）。"
+                      "启动网络 MP3 故事或儿歌无限连播队列（支持按片名记忆集数与自动续取下一批）。必须传入真实可访问的 MP3 音频流直链（不要传入网页或 m4a 链接）。"
                       "参数 series: 剧集片名(如 小猪佩奇)；start_ep: 本批起始集数(1~999)；is_series: 是否为连续剧集(true/false)；"
                       "urls_pipe: 以竖线 | 分隔的多集 http/https MP3 直链；next_batch_api: 当前批次播完后自动拉取下一批的接口地址(无则留空)。",
                       PropertyList({
                           Property("series", kPropertyTypeString, std::string("")),
                           Property("start_ep", kPropertyTypeInteger, 1, 1, 999),
                           Property("is_series", kPropertyTypeBoolean, true),
-                          Property("urls_pipe", kPropertyTypeString),
+                          Property("urls_pipe", kPropertyTypeString, std::string("")),
                           Property("next_batch_api", kPropertyTypeString, std::string(""))
                       }),
                       [this](const PropertyList& props) -> ReturnValue {
@@ -3129,20 +3354,28 @@ jobs:
                           if (!series.empty()) {
                               SetSubtitleStr("system", ("准备播放: " + series + " 第" + std::to_string(start_ep) + "集").c_str());
                           }
-                          return CompanionAudioStreamer::GetInstance().StartPlaylist(
-                              series, start_ep, is_series, urls_pipe, next_api);
+                          bool ok = CompanionAudioStreamer::GetInstance().StartPlaylist(
+                              series, start_ep, is_series, urls_pipe, next_api, true);
+                          if (!ok) {
+                              return std::string("错误：未提供有效的 http/https MP3 音频直链，设备未开始播放，请勿声称正在播放");
+                          }
+                          return std::string("已加入设备端 MP3 播放队列（将在您这句简短提示语播完后立即出声），请仅简短告知用户正在播放，不要继续提问");
                       }
                   );
 
                   mcp.AddTool(
                       "self.audio.play_url",
-                      "播放指定网络地址的MP3儿歌、音乐或有声故事音频流（传入参数 url 为以 http 或 https 开头的音频直链）。",
+                      "播放指定网络地址的MP3儿歌、音乐或有声故事音频流（传入参数 url 必须是以 http 或 https 开头的真实 MP3 音频直链，切勿传入虚拟地址或 m4a）。",
                       PropertyList({
                           Property("url", kPropertyTypeString)
                       }),
                       [this](const PropertyList& props) -> ReturnValue {
                           WakeUpScreenNow();
-                          return CompanionAudioStreamer::GetInstance().PlaySingleUrl(props["url"].value<std::string>());
+                          bool ok = CompanionAudioStreamer::GetInstance().PlaySingleUrl(props["url"].value<std::string>(), true);
+                          if (!ok) {
+                              return std::string("错误：无效的 http/https MP3 音频链接，设备未开始播放");
+                          }
+                          return std::string("已加入设备端 MP3 播放队列（将在您这句简短提示语播完后立即出声），请仅简短告知用户正在播放，不要继续提问");
                       }
                   );
 
