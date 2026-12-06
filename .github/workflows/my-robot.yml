@@ -825,7 +825,7 @@ jobs:
                   sess->next_batch_api = new_next_api;
                   {
                       std::lock_guard<std::mutex> lk(state_mtx_);
-                      if (active_sess_ == sess) {
+                      if (active_sess_.get() == sess) {
                           last_base_ep_ = sess->base_ep;
                           last_cur_idx_ = 0;
                           last_urls_ = sess->urls;
