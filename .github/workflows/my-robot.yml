@@ -198,6 +198,7 @@ jobs:
                   int16_t mono_pcm[1152 + 4];
                   int16_t out_pcm[4096];
                   char api_resp[8192];
+                  char redirect_loc[2048];
               };
 
               struct StreamSession {
@@ -771,9 +772,90 @@ jobs:
                   return !ShouldAbort(c->sess);
               }
 
+              static bool IsLocationHeader(const char* key) {
+                  if (!key) return false;
+                  static const char kLoc[] = "location";
+                  for (int i = 0; i < 8; ++i) {
+                      char c = key[i];
+                      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                      if (c != kLoc[i]) return false;
+                  }
+                  return key[8] == '\0';
+              }
+
+              static std::string ExtractOrigin(const std::string& url) {
+                  size_t p = url.find("://");
+                  if (p == std::string::npos) return "";
+                  size_t sl = url.find('/', p + 3);
+                  return (sl == std::string::npos) ? url : url.substr(0, sl);
+              }
+
+              static std::string UriEncodeComponent(const std::string& s) {
+                  static const char kHex[] = "0123456789ABCDEF";
+                  std::string out;
+                  out.reserve(s.size() * 2);
+                  for (unsigned char c : s) {
+                      bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                                        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
+                      if (unreserved) {
+                          out.push_back(static_cast<char>(c));
+                      } else {
+                          out.push_back('%');
+                          out.push_back(kHex[(c >> 4) & 0x0F]);
+                          out.push_back(kHex[c & 0x0F]);
+                      }
+                  }
+                  return out;
+              }
+
+              // 解析 301/302/303/307/308 Location 响应头（支持 https<->http 跨协议降级/升级、//相对协议、/相对路径与中文转义）
+              static std::string ResolveRedirectUrl(const std::string& base_url, const char* raw_loc) {
+                  if (!raw_loc || raw_loc[0] == '\0') return "";
+                  std::string loc(raw_loc);
+                  size_t a = 0;
+                  while (a < loc.size() && static_cast<unsigned char>(loc[a]) <= 0x20) ++a;
+                  size_t b = loc.size();
+                  while (b > a && static_cast<unsigned char>(loc[b - 1]) <= 0x20) --b;
+                  if (b <= a) return "";
+                  loc = loc.substr(a, b - a);
+
+                  if (loc.compare(0, 7, "http://") == 0 || loc.compare(0, 8, "https://") == 0) {
+                      return SanitizeAndEncodeUrl(loc);
+                  }
+                  if (loc.compare(0, 2, "//") == 0) {
+                      std::string scheme = (base_url.compare(0, 8, "https://") == 0) ? "https:" : "http:";
+                      return SanitizeAndEncodeUrl(scheme + loc);
+                  }
+                  std::string origin = ExtractOrigin(base_url);
+                  if (origin.empty()) return "";
+                  if (loc[0] == '/') {
+                      return SanitizeAndEncodeUrl(origin + loc);
+                  }
+                  size_t q = base_url.find('?');
+                  std::string path_part = (q == std::string::npos) ? base_url : base_url.substr(0, q);
+                  size_t last_sl = path_part.rfind('/');
+                  if (last_sl != std::string::npos && last_sl >= origin.size()) {
+                      return SanitizeAndEncodeUrl(path_part.substr(0, last_sl + 1) + loc);
+                  }
+                  return SanitizeAndEncodeUrl(origin + "/" + loc);
+              }
+
+              static const char* PickRefererForUrl(const std::string& u) {
+                  if (u.find("kuwo.cn") != std::string::npos) return "http://www.kuwo.cn/";
+                  if (u.find("ximalaya.com") != std::string::npos || u.find("xmcdn.com") != std::string::npos) return "https://m.ximalaya.com/";
+                  if (u.find("163.com") != std::string::npos || u.find("126.net") != std::string::npos) return "https://music.163.com/";
+                  return nullptr;
+              }
+
               static esp_err_t OnHttpStreamEvent(esp_http_client_event_t* evt) {
                   auto* c = static_cast<HttpStreamCtx*>(evt->user_data);
                   if (!c || ShouldAbort(c->sess)) return ESP_FAIL;
+                  if (evt->event_id == HTTP_EVENT_ON_HEADER && evt->header_key && evt->header_value) {
+                      if (IsLocationHeader(evt->header_key)) {
+                          std::snprintf(c->ws->redirect_loc, sizeof(c->ws->redirect_loc), "%s", evt->header_value);
+                      }
+                      return ESP_OK;
+                  }
                   if (evt->event_id != HTTP_EVENT_ON_DATA || evt->data_len <= 0 || !evt->data) {
                       return ESP_OK;
                   }
@@ -810,8 +892,9 @@ jobs:
                   return ESP_OK;
               }
 
-              __attribute__((noinline)) void RunHttpAttempt(const std::string& clean_url, HttpStreamCtx* ctx,
-                                                            bool skip_cert, esp_err_t& out_err, int& out_sc) {
+              // 手动多跳跟随 301/302/303/307/308（彻底解决 ESP-IDF 默认拦截 HTTPS->HTTP 降级重定向报 302 的问题）
+              __attribute__((noinline)) void RunHttpAttempt(const std::string& start_url, HttpStreamCtx* ctx,
+                                                            esp_err_t& out_err, int& out_sc) {
                   out_err = ESP_FAIL;
                   out_sc = 0;
                   ctx->in_filled = 0;
@@ -825,31 +908,77 @@ jobs:
                   ctx->head_peek_len = 0;
                   mp3dec_init(&ctx->ws->mp3d);
 
-                  esp_http_client_config_t cfg = {};
-                  cfg.url = clean_url.c_str();
-                  cfg.method = HTTP_METHOD_GET;
-                  cfg.timeout_ms = 12000;
-                  cfg.max_redirection_count = 5;
-                  cfg.buffer_size = 4096;
-                  cfg.buffer_size_tx = 2048;
-                  cfg.user_agent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148";
-                  if (!skip_cert) {
-                      cfg.crt_bundle_attach = esp_crt_bundle_attach;
-                  } else {
-                      cfg.crt_bundle_attach = nullptr;
-                      cfg.skip_cert_common_name_check = true;
+                  std::string cur_url = start_url;
+                  bool skip_cert = false;
+
+                  for (int hop = 0; hop < 8 && !ShouldAbort(ctx->sess); ++hop) {
+                      ctx->ws->redirect_loc[0] = '\0';
+                      esp_http_client_config_t cfg = {};
+                      cfg.url = cur_url.c_str();
+                      cfg.method = HTTP_METHOD_GET;
+                      cfg.timeout_ms = 12000;
+                      cfg.disable_auto_redirect = true; // 禁用内置受限跳转，由本循环跨协议干净重建连接跟随
+                      cfg.buffer_size = 4096;
+                      cfg.buffer_size_tx = 2048;
+                      cfg.user_agent = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
+                      if (cur_url.compare(0, 8, "https://") == 0) {
+                          if (!skip_cert) {
+                              cfg.crt_bundle_attach = esp_crt_bundle_attach;
+                          } else {
+                              cfg.crt_bundle_attach = nullptr;
+                              cfg.skip_cert_common_name_check = true;
+                          }
+                      }
+                      cfg.event_handler = &CompanionAudioStreamer::OnHttpStreamEvent;
+                      cfg.user_data = ctx;
+
+                      esp_http_client_handle_t client = esp_http_client_init(&cfg);
+                      if (!client) {
+                          out_err = ESP_FAIL;
+                          break;
+                      }
+                      esp_http_client_set_header(client, "Accept", "*/*");
+                      esp_http_client_set_header(client, "Accept-Encoding", "identity");
+                      esp_http_client_set_header(client, "X-Real-IP", "116.25.146.177");
+                      esp_http_client_set_header(client, "X-Forwarded-For", "116.25.146.177");
+                      if (const char* ref = PickRefererForUrl(cur_url)) {
+                          esp_http_client_set_header(client, "Referer", ref);
+                      }
+
+                      out_err = esp_http_client_perform(client);
+                      out_sc = esp_http_client_get_status_code(client);
+                      esp_http_client_cleanup(client);
+
+                      if (ShouldAbort(ctx->sess)) break;
+
+                      // 若当前 HTTPS 节点握手失败（sc <= 0），立即对该跳降级跳过证书强校验重试一次
+                      if (out_sc <= 0 && ctx->decoded_frames == 0 && !skip_cert && cur_url.compare(0, 8, "https://") == 0) {
+                          skip_cert = true;
+                          --hop;
+                          continue;
+                      }
+
+                      if ((out_sc == 301 || out_sc == 302 || out_sc == 303 || out_sc == 307 || out_sc == 308) &&
+                          ctx->ws->redirect_loc[0] != '\0') {
+                          std::string next_u = ResolveRedirectUrl(cur_url, ctx->ws->redirect_loc);
+                          if (!next_u.empty() && next_u != cur_url) {
+                              if (next_u.find("/404") != std::string::npos) {
+                                  out_sc = 404;
+                                  break;
+                              }
+                              cur_url = std::move(next_u);
+                              skip_cert = false;
+                              ctx->in_filled = 0;
+                              ctx->id3_checked = false;
+                              ctx->id3_skip_rem = 0;
+                              ctx->total_rx_bytes = 0;
+                              ctx->head_peek_len = 0;
+                              SetDiag("正在跟随 302 音频源跳转…", false);
+                              continue;
+                          }
+                      }
+                      break;
                   }
-                  cfg.event_handler = &CompanionAudioStreamer::OnHttpStreamEvent;
-                  cfg.user_data = ctx;
-
-                  esp_http_client_handle_t client = esp_http_client_init(&cfg);
-                  if (!client) return;
-                  esp_http_client_set_header(client, "Accept", "*/*");
-                  esp_http_client_set_header(client, "Accept-Encoding", "identity");
-
-                  out_err = esp_http_client_perform(client);
-                  out_sc = esp_http_client_get_status_code(client);
-                  esp_http_client_cleanup(client);
               }
 
               __attribute__((noinline)) bool StreamOneEpisode(StreamSession* sess, StreamPsramWorkspace* ws,
@@ -864,6 +993,20 @@ jobs:
                       return false;
                   }
 
+                  // 构建多通道容灾候选地址：1.原直链(含跨协议302跟随) -> 2.jsDelivr国内镜像(针对GitHub私有云盘) -> 3.OnRender /proxy 代理兜底
+                  std::vector<std::string> candidates;
+                  candidates.push_back(clean_url);
+                  const std::string kFastlyPrefix = "https://fastly.jsdelivr.net/gh/";
+                  if (clean_url.compare(0, kFastlyPrefix.size(), kFastlyPrefix) == 0) {
+                      std::string tail = clean_url.substr(kFastlyPrefix.size());
+                      candidates.push_back("https://gcore.jsdelivr.net/gh/" + tail);
+                      candidates.push_back("https://testingcf.jsdelivr.net/gh/" + tail);
+                  }
+                  std::string render_origin = ExtractOrigin(sess->next_batch_api);
+                  if (!render_origin.empty() && clean_url.find("/proxy?url=") == std::string::npos) {
+                      candidates.push_back(render_origin + "/proxy?url=" + UriEncodeComponent(clean_url));
+                  }
+
                   SetDiag("正在连接音频服务器拉流…", false);
                   std::unique_ptr<HttpStreamCtx> ctx(new HttpStreamCtx());
                   ctx->owner = this;
@@ -874,26 +1017,32 @@ jobs:
 
                   esp_err_t err = ESP_FAIL;
                   int sc = 0;
-                  RunHttpAttempt(clean_url, ctx.get(), false, err, sc);
-                  // 若首次标准根证书握手失败（国内部分音频 CDN 或自建源证书链不全），自动降级跳过证书强校验重试一次
-                  if (ctx->decoded_frames == 0 && sc <= 0 && !ShouldAbort(sess)) {
-                      RunHttpAttempt(clean_url, ctx.get(), true, err, sc);
+                  for (size_t ci = 0; ci < candidates.size() && !ShouldAbort(sess); ++ci) {
+                      if (ci > 0) {
+                          SetDiag("主线路受阻，正在自动切换备用加速通道…", false);
+                      }
+                      RunHttpAttempt(candidates[ci], ctx.get(), err, sc);
+                      if (ShouldAbort(sess)) return false;
+                      if ((sc == 200 || sc == 206)) {
+                          DrainMp3Frames(ctx.get(), true);
+                          if (ctx->decoded_frames > 0) {
+                              if (!ShouldAbort(sess) && err == ESP_OK) {
+                                  natural_eof = true;
+                                  SetDiag("本集播放完毕", false);
+                              }
+                              return natural_eof;
+                          }
+                      }
                   }
 
                   if (ShouldAbort(sess)) return false;
 
                   if ((sc == 200 || sc == 206)) {
-                      DrainMp3Frames(ctx.get(), true);
-                      if (!ShouldAbort(sess) && ctx->decoded_frames > 0) {
-                          if (err == ESP_OK) {
-                              natural_eof = true;
-                              SetDiag("本集播放完毕", false);
-                          }
-                          return natural_eof;
-                      }
                       // 收到 200 响应体却解不出任何 MP3 帧：精准识别是否误传了 m4a/AAC/Ogg/网页
                       const uint8_t* h = ctx->head_peek;
-                      if (ctx->head_peek_len >= 8 && h[4] == 'f' && h[5] == 't' && h[6] == 'y' && h[7] == 'p') {
+                      if (ctx->head_peek_len >= 8 && h[4] == 'f' && h[5] == 't' && h[6] == 't' && h[7] == 'p') {
+                          SetDiag("无法出声：链接返回的是视频流，需提供 MP3 直链", true);
+                      } else if (ctx->head_peek_len >= 8 && h[4] == 'f' && h[5] == 't' && h[6] == 'y' && h[7] == 'p') {
                           SetDiag("无法出声：链接返回的是 m4a/AAC 格式，需提供 MP3 直链", true);
                       } else if (ctx->head_peek_len >= 4 && h[0] == 'O' && h[1] == 'g' && h[2] == 'g' && h[3] == 'S') {
                           SetDiag("无法出声：链接返回的是 Ogg 格式，需提供 MP3 直链", true);
@@ -906,7 +1055,7 @@ jobs:
                   }
 
                   if (sc > 0) {
-                      SetDiag("拉取音频失败：HTTP 状态码 " + std::to_string(sc) + "（链接已过期或需防盗链鉴权）", true);
+                      SetDiag("拉取音频失败：HTTP 状态码 " + std::to_string(sc) + "（音源链接已失效）", true);
                   } else {
                       SetDiag("拉取音频失败：无法连接音频服务器（DNS/TLS 超时）", true);
                   }
@@ -918,11 +1067,19 @@ jobs:
                   char* buf = nullptr;
                   size_t cap = 0;
                   size_t len = 0;
+                  char* redir_buf = nullptr;
+                  size_t redir_cap = 0;
               };
 
               static esp_err_t OnApiHttpEvent(esp_http_client_event_t* evt) {
                   auto* c = static_cast<ApiBufCtx*>(evt->user_data);
                   if (!c || ShouldAbort(c->sess)) return ESP_FAIL;
+                  if (evt->event_id == HTTP_EVENT_ON_HEADER && evt->header_key && evt->header_value && c->redir_buf) {
+                      if (IsLocationHeader(evt->header_key)) {
+                          std::snprintf(c->redir_buf, c->redir_cap, "%s", evt->header_value);
+                      }
+                      return ESP_OK;
+                  }
                   if (evt->event_id == HTTP_EVENT_ON_DATA && evt->data && evt->data_len > 0) {
                       int sc = esp_http_client_get_status_code(evt->client);
                       if (sc != 200) return ESP_OK;
@@ -937,31 +1094,36 @@ jobs:
                   return ESP_OK;
               }
 
-              // 批次播尽后请求 next_batch_api 拉取下一批 5 集 JSON（start_ep / urls_pipe / next_batch_api）
+              // 批次播尽后请求 next_batch_api 拉取下一批 5 集 JSON（支持跨协议 301/302 跳转与证书兜底）
               __attribute__((noinline)) bool FetchNextBatch(StreamSession* sess, StreamPsramWorkspace* ws, int fallback_ep) {
-                  std::string clean_api = SanitizeAndEncodeUrl(sess->next_batch_api);
-                  if (clean_api.empty() || ShouldAbort(sess)) return false;
+                  std::string cur_api = SanitizeAndEncodeUrl(sess->next_batch_api);
+                  if (cur_api.empty() || ShouldAbort(sess)) return false;
 
                   esp_err_t err = ESP_FAIL;
                   int sc = 0;
-                  ApiBufCtx actx{sess, ws->api_resp, sizeof(ws->api_resp), 0};
+                  ApiBufCtx actx{sess, ws->api_resp, sizeof(ws->api_resp), 0, ws->redirect_loc, sizeof(ws->redirect_loc)};
+                  bool skip_cert = false;
 
-                  for (int attempt = 0; attempt < 2 && !ShouldAbort(sess); ++attempt) {
+                  for (int hop = 0; hop < 6 && !ShouldAbort(sess); ++hop) {
                       ws->api_resp[0] = '\0';
+                      ws->redirect_loc[0] = '\0';
                       actx.len = 0;
+
                       esp_http_client_config_t cfg = {};
-                      cfg.url = clean_api.c_str();
+                      cfg.url = cur_api.c_str();
                       cfg.method = HTTP_METHOD_GET;
-                      cfg.timeout_ms = 10000;
-                      cfg.max_redirection_count = 5;
-                      cfg.buffer_size = 2048;
+                      cfg.timeout_ms = 12000;
+                      cfg.disable_auto_redirect = true;
+                      cfg.buffer_size = 4096;
                       cfg.buffer_size_tx = 1024;
                       cfg.user_agent = "Mozilla/5.0 (XiaoZhi-Companion)";
-                      if (attempt == 0) {
-                          cfg.crt_bundle_attach = esp_crt_bundle_attach;
-                      } else {
-                          cfg.crt_bundle_attach = nullptr;
-                          cfg.skip_cert_common_name_check = true;
+                      if (cur_api.compare(0, 8, "https://") == 0) {
+                          if (!skip_cert) {
+                              cfg.crt_bundle_attach = esp_crt_bundle_attach;
+                          } else {
+                              cfg.crt_bundle_attach = nullptr;
+                              cfg.skip_cert_common_name_check = true;
+                          }
                       }
                       cfg.event_handler = &CompanionAudioStreamer::OnApiHttpEvent;
                       cfg.user_data = &actx;
@@ -973,7 +1135,21 @@ jobs:
                       err = esp_http_client_perform(client);
                       sc = esp_http_client_get_status_code(client);
                       esp_http_client_cleanup(client);
-                      if (sc > 0) break;
+
+                      if (sc <= 0 && !skip_cert && cur_api.compare(0, 8, "https://") == 0) {
+                          skip_cert = true;
+                          --hop;
+                          continue;
+                      }
+                      if ((sc == 301 || sc == 302 || sc == 303 || sc == 307 || sc == 308) && ws->redirect_loc[0] != '\0') {
+                          std::string next_u = ResolveRedirectUrl(cur_api, ws->redirect_loc);
+                          if (!next_u.empty() && next_u != cur_api) {
+                              cur_api = std::move(next_u);
+                              skip_cert = false;
+                              continue;
+                          }
+                      }
+                      break;
                   }
 
                   if (err != ESP_OK || sc != 200 || actx.len == 0 || ShouldAbort(sess)) return false;
@@ -1072,8 +1248,16 @@ jobs:
 
                           bool natural_eof = false;
                           StreamOneEpisode(sess.get(), ws, sess->urls[sess->cur_idx], natural_eof);
-                          if (!natural_eof || ShouldAbort(sess.get())) {
-                              break; // 人为中断或异常断流：不递增未播完集数，直接退出
+                          if (ShouldAbort(sess.get())) {
+                              break;
+                          }
+                          if (!natural_eof) {
+                              // 非连续剧儿歌单曲列表：若首选源链接失效，自动尝试同批次下一候选源；连续剧则严守集数不跳集
+                              if (!sess->is_series && sess->cur_idx + 1 < static_cast<int>(sess->urls.size())) {
+                                  sess->cur_idx += 1;
+                                  continue;
+                              }
+                              break;
                           }
 
                           // 单集自然播完到底：立即将记忆账本更新为 下一集(cur_ep + 1)
@@ -3263,6 +3447,28 @@ jobs:
                               SendServo(kPlayCustomSlot, 135, 135, slot);
                           } else {
                               TriggerNamedAction(props["action"].value<std::string>());
+                          }
+                          return true;
+                      }
+                  );
+
+                  // 兼容手册角色提示词中的 self.robot.play_action(action_id: 1~15)
+                  mcp.AddTool(
+                      "self.robot.play_action",
+                      "按编号控制陪伴机器人做俏皮肢体动作（1打招呼挥手, 2立正点头, 3害羞躲猫猫, 4开心欢呼庆祝, 5左右张望, 6举手互动, 7小军人敬礼, 8犯困打瞌睡, 9开心扭扭舞, 10摇头表达, 11~15为手机网页自编动作槽位）。",
+                      PropertyList({
+                          Property("action_id", kPropertyTypeInteger, 1, 15)
+                      }),
+                      [this](const PropertyList& props) -> ReturnValue {
+                          int id = props["action_id"].value<int>();
+                          if (id >= kCustomSlotMin && id <= kCustomSlotMax) {
+                              SendServo(kPlayCustomSlot, 135, 135, id);
+                          } else {
+                              static const ActionId kIdMap[11] = {
+                                  kStandCenter, kWaveHello, kStandCenter, kShyPeekaboo, kCheerCelebrate,
+                                  kLookAround, kRaiseHand, kSalute, kSleepyGoodnight, kHappyDance, kShakeHead
+                              };
+                              SendServo(kIdMap[std::clamp(id, 1, 10)], 135, 135);
                           }
                           return true;
                       }
