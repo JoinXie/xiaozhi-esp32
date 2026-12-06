@@ -21,7 +21,7 @@ jobs:
       - name: Inject Living Big-Eye Screen + Mobile Web Studio + 10-Action Servos
         shell: python3 {0}
         run: |
-          import pathlib, re
+          import json, pathlib, re
 
           cmake_p = pathlib.Path('main/CMakeLists.txt')
           if cmake_p.exists():
@@ -64,6 +64,25 @@ jobs:
           bl_path.write_text(bl_src, encoding='utf-8')
 
           bdir = pathlib.Path('main/boards/bread-compact-wifi-lcd')
+          # 网络与内存稳定性扩容：默认 LWIP_MAX_SOCKETS=10 且 httpd 默认占 7+2=9 个套接字，
+          # 手机连发大图/动图会耗尽全局套接字并挤爆 3+6 个超小 Wi-Fi RX 缓冲，导致网页卡死且唤醒报“无法连接服务”。
+          cfg_json_p = bdir / 'config.json'
+          cfg_data = json.loads(cfg_json_p.read_text(encoding='utf-8'))
+          extra_sdk = [
+              'CONFIG_LWIP_MAX_SOCKETS=16',
+              'CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y',
+              'CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8',
+              'CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=24',
+              'CONFIG_ESP_WIFI_RX_BA_WIN=6',
+              'CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=32',
+          ]
+          for _b in cfg_data.get('builds', []):
+              _arr = _b.setdefault('sdkconfig_append', [])
+              for _opt in extra_sdk:
+                  _k = _opt.split('=', 1)[0]
+                  _arr[:] = [_x for _x in _arr if _x.split('=', 1)[0] != _k]
+                  _arr.append(_opt)
+          cfg_json_p.write_text(json.dumps(cfg_data, indent=4, ensure_ascii=False) + '\n', encoding='utf-8')
           h_core = r'''#pragma once
 
           #include "application.h"
@@ -294,11 +313,22 @@ jobs:
               std::atomic<int> screen_stage_{0};       // 0=正常亮 1=15%微光提示 2=已息屏
               std::atomic<int> sleep_sec_{60};         // 0=保持常亮
               std::atomic<int> sleep_floor_level_{0};  // 0=全黑，10=10%微光防充电宝断电
+              std::atomic<int> web_boost_secs_{0};     // 网页活跃期间临时切 Wi-Fi 高性能模式防大图丢包卡死
+              std::atomic<bool> web_wifi_boosted_{false};
               esp_timer_handle_t screen_guard_timer_ = nullptr;
+
+              void BoostWifiForWeb() {
+                  int prev = web_boost_secs_.exchange(25);
+                  if (!web_wifi_boosted_.exchange(true) || prev <= 20) {
+                      Application::GetInstance().Schedule([]() {
+                          Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+                      });
+                  }
+              }
 
               void InitScreenGuard() {
                   {
-                      Settings s("companion", true);
+                      Settings s("companion", false);
                       sleep_sec_.store(std::clamp(static_cast<int>(s.GetInt("sleep_sec", 60)), 0, 3600));
                       sleep_floor_level_.store(std::clamp(static_cast<int>(s.GetInt("sleep_floor", 0)), 0, 50));
                   }
@@ -316,6 +346,15 @@ jobs:
 
               // 每 1 秒巡检一次设备状态
               void ScreenGuardTick() {
+                  int wb = web_boost_secs_.load();
+                  if (wb > 0 && web_boost_secs_.fetch_sub(1) == 1) {
+                      web_wifi_boosted_.store(false);
+                      Application::GetInstance().Schedule([]() {
+                          if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+                              Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+                          }
+                      });
+                  }
                   auto state = Application::GetInstance().GetDeviceState();
                   int sleep_sec = sleep_sec_.load();
                   if (state != kDeviceStateIdle || sleep_sec <= 0) {
@@ -349,6 +388,7 @@ jobs:
 
               uint8_t* psram_frames_ = nullptr;
               uint8_t* front_buf_ = nullptr;
+              int target_frame_count_ = 1;
               int custom_frame_count_ = 0;
               int custom_frame_idx_ = 0;
               int custom_frame_delay_ms_ = 200;
@@ -464,6 +504,7 @@ jobs:
                   if (front_buf_) {
           #if LVGL_VERSION_MAJOR >= 9
                       img_dsc_a_.header.magic = LV_IMAGE_HEADER_MAGIC;
+                      img_dsc_a_.header.flags = LV_IMAGE_FLAGS_MODIFIABLE;
                       img_dsc_a_.header.cf = LV_COLOR_FORMAT_RGB565;
                       img_dsc_a_.header.w = kWidth;
                       img_dsc_a_.header.h = kHeight;
@@ -620,10 +661,10 @@ jobs:
                       SetObjVisible(stage_, false);
                       if (need_img_refresh || !showing_custom_) {
                           showing_custom_ = true;
-                          dsc_toggle_ = !dsc_toggle_;
           #if LVGL_VERSION_MAJOR >= 9
-                          lv_image_set_src(custom_img_, dsc_toggle_ ? &img_dsc_a_ : &img_dsc_b_);
+                          lv_image_set_src(custom_img_, &img_dsc_a_);
           #else
+                          dsc_toggle_ = !dsc_toggle_;
                           lv_img_set_src(custom_img_, dsc_toggle_ ? &img_dsc_a_ : &img_dsc_b_);
           #endif
                           lv_obj_invalidate(custom_img_);
@@ -871,7 +912,7 @@ jobs:
               static std::string SlotKey(int slot) { return "slot_" + std::to_string(slot); }
 
               void LoadAllCustomSlots() {
-                  Settings s("companion_seq", true);
+                  Settings s("companion_seq", false);
                   std::lock_guard<std::mutex> lk(seq_mtx_);
                   for (int slot = kCustomSlotMin; slot <= kCustomSlotMax; ++slot) {
                       int i = slot - kCustomSlotMin;
@@ -1230,13 +1271,33 @@ jobs:
             }
             tip(frames.length>1?('已生成 '+frames.length+' 张轮播相册！'):'照片已就绪，点投送即可上屏！');
           }
+          let sending=false;
+          async function postSafe(u,body,ms){
+            const c=new AbortController(),t=setTimeout(()=>c.abort(),ms||12000);
+            try{
+              const r=await fetch(u,{method:'POST',body:body,signal:c.signal});
+              if(!r.ok)throw new Error('HTTP '+r.status);
+              return r;
+            }finally{clearTimeout(t);}
+          }
           async function sendRawList(list,delay,lock){
-            tip('正在投送到屏幕 (共'+list.length+'帧)...');
-            await fetch('/api/anim_init?count='+list.length+'&delay='+delay+'&lock='+(lock?1:0),{method:'POST'});
-            for(let i=0;i<list.length;i++){
-              await fetch('/api/frame?idx='+i,{method:'POST',body:list[i]});
+            if(!list||!list.length)return;
+            if(sending){tip('⏳ 正在传输上一组画面，请稍候…');return;}
+            sending=true;
+            const snap=list.slice();
+            try{
+              tip('正在投送到屏幕 (0/'+snap.length+')...');
+              await postSafe('/api/anim_init?count='+snap.length+'&delay='+delay+'&lock='+(lock?1:0),null,8000);
+              for(let i=0;i<snap.length;i++){
+                tip('正在投送到屏幕 ('+(i+1)+'/'+snap.length+')...');
+                await postSafe('/api/frame?idx='+i,snap[i],15000);
+              }
+              tip('✨ 已成功亮在机器人屏幕上！');
+            }catch(e){
+              tip('⚠️ 传输繁忙或中断，请再点一次重试');
+            }finally{
+              sending=false;
             }
-            tip('✨ 已成功亮在机器人屏幕上！');
           }
           function sendFrames(){
             if(!frames.length){tip('请先选一张照片或动图哦');return;}
@@ -1386,7 +1447,8 @@ jobs:
                       if (httpd_query_key_value(q, "lock", v, sizeof(v)) == ESP_OK) lock_chat = std::atoi(v);
                   }
                   if (xSemaphoreTake(self->mutex_, pdMS_TO_TICKS(100)) == pdPASS) {
-                      self->custom_frame_count_ = std::clamp(count, 1, kMaxFrames);
+                      self->target_frame_count_ = std::clamp(count, 1, kMaxFrames);
+                      self->custom_frame_count_ = 0;
                       self->custom_frame_delay_ms_ = std::clamp(delay_ms, 60, 5000);
                       self->lock_custom_in_chat_ = (lock_chat != 0);
                       self->custom_frame_idx_ = 0;
@@ -1399,6 +1461,7 @@ jobs:
                   WakeFromReq(req);
                   auto* self = static_cast<CompanionStudio*>(req->user_ctx);
                   if (!self->psram_frames_ || !self->front_buf_ || req->content_len != kFrameBytes) {
+                      httpd_resp_set_hdr(req, "Connection", "close");
                       return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad size");
                   }
                   char q[48] = {};
@@ -1410,18 +1473,29 @@ jobs:
                   idx = std::clamp(idx, 0, kMaxFrames - 1);
                   uint8_t* dst = self->psram_frames_ + idx * kFrameBytes;
 
+                  // 4KB 分块接收 + 超时上限 + 主动让出时间片：彻底杜绝单线程 httpd 死循环卡死与 Wi-Fi/MQTT 饿死
+                  std::vector<uint8_t> chunk(4096);
                   size_t received = 0;
+                  int timeouts = 0;
                   while (received < kFrameBytes) {
-                      int r = httpd_req_recv(req, reinterpret_cast<char*>(dst + received), kFrameBytes - received);
+                      size_t want = std::min<size_t>(chunk.size(), kFrameBytes - received);
+                      int r = httpd_req_recv(req, reinterpret_cast<char*>(chunk.data()), want);
                       if (r <= 0) {
-                          if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+                          if (r == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts <= 2) continue;
+                          httpd_resp_set_hdr(req, "Connection", "close");
                           return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Recv err");
                       }
-                      received += static_cast<size_t>(r);
+                      timeouts = 0;
+                      size_t got = static_cast<size_t>(r);
+                      std::memcpy(dst + received, chunk.data(), got);
+                      received += got;
+                      if ((received & 0x3FFFU) == 0) vTaskDelay(1);
                   }
 
-                  if (xSemaphoreTake(self->mutex_, pdMS_TO_TICKS(100)) == pdPASS) {
+                  if (xSemaphoreTake(self->mutex_, pdMS_TO_TICKS(200)) == pdPASS) {
                       ApplyByteOrder(dst, self->swap_rgb_bytes_);
+                      int ready = std::min(idx + 1, std::max(1, self->target_frame_count_));
+                      if (ready > self->custom_frame_count_) self->custom_frame_count_ = ready;
                       if (idx == 0) {
                           std::memcpy(self->front_buf_, dst, kFrameBytes);
                           self->has_custom_media_ = true;
@@ -1490,7 +1564,10 @@ jobs:
 
               static void WakeFromReq(httpd_req_t* req) {
                   auto* s = req ? static_cast<CompanionStudio*>(req->user_ctx) : nullptr;
-                  if (s) s->WakeUpScreenNow();
+                  if (s) {
+                      s->WakeUpScreenNow();
+                      s->BoostWifiForWeb();
+                  }
               }
 
               static esp_err_t SendSysState(httpd_req_t* req, CompanionStudio* self) {
@@ -1534,6 +1611,7 @@ jobs:
               }
 
               static esp_err_t HttpErrorZh(httpd_req_t* req, const char* msg) {
+                  httpd_resp_set_hdr(req, "Connection", "close");
                   httpd_resp_set_status(req, "400 Bad Request");
                   httpd_resp_set_type(req, "text/plain; charset=utf-8");
                   return httpd_resp_send(req, msg, HTTPD_RESP_USE_STRLEN);
@@ -1544,12 +1622,14 @@ jobs:
                   if (total == 0 || total > 2048) return false;
                   out.assign(total, '\0');
                   size_t received = 0;
+                  int timeouts = 0;
                   while (received < total) {
                       int r = httpd_req_recv(req, &out[received], total - received);
                       if (r <= 0) {
-                          if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+                          if (r == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts <= 2) continue;
                           return false;
                       }
+                      timeouts = 0;
                       received += static_cast<size_t>(r);
                   }
                   return true;
@@ -1628,16 +1708,18 @@ jobs:
 
                   std::vector<char> buf(4096);   // 4096 字节分块放堆上，规避 -Werror=frame-larger-than=1536
                   size_t received = 0;
+                  int timeouts = 0;
                   bool ok = true;
                   bool magic_checked = false;
                   while (received < total) {
                       size_t want = std::min<size_t>(buf.size(), total - received);
                       int r = httpd_req_recv(req, buf.data(), want);
                       if (r <= 0) {
-                          if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+                          if (r == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts <= 3) continue;
                           ok = false;
                           break;
                       }
+                      timeouts = 0;
                       size_t got = static_cast<size_t>(r);
                       if (!magic_checked) {
                           magic_checked = true;
@@ -1687,9 +1769,12 @@ jobs:
               void StartWebServer() {
                   if (httpd_) return;
                   httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-                  cfg.stack_size = 10240;
-                  cfg.max_uri_handlers = 12;
+                  cfg.stack_size = 8192;
+                  cfg.max_open_sockets = 3;      // 严格限流网页并发套接字(3+2=5)，为小智语音云端预留充足套接字
+                  cfg.max_uri_handlers = 14;
                   cfg.lru_purge_enable = true;
+                  cfg.recv_wait_timeout = 5;
+                  cfg.send_wait_timeout = 5;
                   if (httpd_start(&httpd_, &cfg) == ESP_OK) {
                       const httpd_uri_t u_idx  = { "/",              HTTP_GET,  &CompanionStudio::HttpIndexHandler,    this };
                       const httpd_uri_t u_init = { "/api/anim_init", HTTP_POST, &CompanionStudio::HttpAnimInitHandler, this };
@@ -1728,7 +1813,7 @@ jobs:
                       "参数 slot 取值 0~15：填 11~15 可直接点播对应自定义槽位（0 表示不使用，动作编号上限已由 10 扩展到 15）；"
                       "语音说「做动作11」「播放自编动作12」同样可触发 11~15 号自编动作。",
                       PropertyList({
-                          Property("action", kPropertyTypeString),
+                          Property("action", kPropertyTypeString, std::string("")),
                           Property("slot", kPropertyTypeInteger, 0, 0, 15)
                       }),
                       [this](const PropertyList& props) -> ReturnValue {
@@ -1869,7 +1954,11 @@ jobs:
               (cd build && esptool.py --chip esp32s3 merge_bin -o ../out_firmware/merged-binary.bin @flash_args)
             fi
           fi
-          APP_BIN=$(find build -maxdepth 1 -type f -name "*.bin" ! -name "merged-binary.bin" | head -n 1 || true)
+          if [ -f build/xiaozhi.bin ]; then
+            APP_BIN="build/xiaozhi.bin"
+          else
+            APP_BIN=$(find build -maxdepth 1 -type f -name "*.bin" ! -name "merged-binary.bin" ! -name "generated_assets.bin" ! -name "ota_data_initial.bin" | head -n 1 || true)
+          fi
           if [ -n "$APP_BIN" ]; then
             cp "$APP_BIN" out_firmware/app-only.bin
             echo "OTA app-only package: $APP_BIN"
