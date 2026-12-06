@@ -162,7 +162,9 @@ jobs:
               static constexpr gpio_num_t kArmPin  = GPIO_NUM_18;
               static constexpr int kWidth = 240;
               static constexpr int kHeight = 240;
-              static constexpr size_t kFrameBytes = kWidth * kHeight * 2;
+              static constexpr int kStageHeight = 192; // 上方 80% 视觉主舞台 (240x192)
+              static constexpr int kDockHeight = 48;   // 下方 20% 独立语音字幕坞 (240x48)
+              static constexpr size_t kFrameBytes = kWidth * kStageHeight * 2;
               static constexpr int kMaxFrames = 10;
 
               enum ActionId : int {
@@ -394,7 +396,7 @@ jobs:
               int custom_frame_delay_ms_ = 200;
               int64_t last_frame_step_us_ = 0;
               bool has_custom_media_ = false;
-              bool lock_custom_in_chat_ = false;
+              bool lock_custom_in_chat_ = true;
               bool swap_rgb_bytes_ = false;
               bool frame_dirty_ = false;
               bool showing_custom_ = false;
@@ -406,6 +408,8 @@ jobs:
 
               std::string emotion_ = "neutral";
               std::string subtitle_;
+              std::string rendered_sub_;
+              uint32_t rendered_sub_hex_ = 0;
               bool subtitle_dirty_ = false;
               int64_t last_subtitle_us_ = 0;
               int64_t pin_banner_until_us_ = 0;
@@ -501,76 +505,80 @@ jobs:
 
                   root_ = MakeRect(scr, 0, 0, kWidth, kHeight, 0x0B1020, 0);
 
+                  // 上方 80% (240x192) 自定义图片/动图/海报/涂鸦层
                   if (front_buf_) {
           #if LVGL_VERSION_MAJOR >= 9
                       img_dsc_a_.header.magic = LV_IMAGE_HEADER_MAGIC;
                       img_dsc_a_.header.flags = LV_IMAGE_FLAGS_MODIFIABLE;
                       img_dsc_a_.header.cf = LV_COLOR_FORMAT_RGB565;
                       img_dsc_a_.header.w = kWidth;
-                      img_dsc_a_.header.h = kHeight;
+                      img_dsc_a_.header.h = kStageHeight;
                       img_dsc_a_.header.stride = kWidth * 2;
                       img_dsc_a_.data_size = kFrameBytes;
                       img_dsc_a_.data = front_buf_;
                       img_dsc_b_ = img_dsc_a_;
                       custom_img_ = lv_image_create(root_);
                       lv_obj_set_pos(custom_img_, 0, 0);
-                      lv_obj_set_size(custom_img_, kWidth, kHeight);
+                      lv_obj_set_size(custom_img_, kWidth, kStageHeight);
                       lv_image_set_src(custom_img_, &img_dsc_a_);
           #else
                       img_dsc_a_.header.cf = LV_IMG_CF_TRUE_COLOR;
                       img_dsc_a_.header.w = kWidth;
-                      img_dsc_a_.header.h = kHeight;
+                      img_dsc_a_.header.h = kStageHeight;
                       img_dsc_a_.data_size = kFrameBytes;
                       img_dsc_a_.data = front_buf_;
                       img_dsc_b_ = img_dsc_a_;
                       custom_img_ = lv_img_create(root_);
                       lv_obj_set_pos(custom_img_, 0, 0);
-                      lv_obj_set_size(custom_img_, kWidth, kHeight);
+                      lv_obj_set_size(custom_img_, kWidth, kStageHeight);
                       lv_img_set_src(custom_img_, &img_dsc_a_);
           #endif
                       SetObjVisible(custom_img_, false);
                   }
 
-                  stage_ = MakeRect(root_, 0, 0, kWidth, kHeight, 0x0B1020, 0);
+                  // 上方 80% (240x192) 灵动大眼萌脸与声波主舞台
+                  stage_ = MakeRect(root_, 0, 0, kWidth, kStageHeight, 0x0B1020, 0);
 
-                  eye_l_ = MakeRect(stage_, 32, 40, 68, 84, eye_hex_, 26);
-                  eye_r_ = MakeRect(stage_, 140, 40, 68, 84, eye_hex_, 26);
-                  lv_obj_set_style_shadow_width(eye_l_, 18, 0);
+                  eye_l_ = MakeRect(stage_, 34, 28, 64, 72, eye_hex_, 24);
+                  eye_r_ = MakeRect(stage_, 142, 28, 64, 72, eye_hex_, 24);
+                  lv_obj_set_style_shadow_width(eye_l_, 16, 0);
                   lv_obj_set_style_shadow_color(eye_l_, lv_color_hex(eye_hex_), 0);
                   lv_obj_set_style_shadow_opa(eye_l_, LV_OPA_60, 0);
-                  lv_obj_set_style_shadow_width(eye_r_, 18, 0);
+                  lv_obj_set_style_shadow_width(eye_r_, 16, 0);
                   lv_obj_set_style_shadow_color(eye_r_, lv_color_hex(eye_hex_), 0);
                   lv_obj_set_style_shadow_opa(eye_r_, LV_OPA_60, 0);
 
-                  spk_l1_ = MakeRect(eye_l_, 12, 12, 18, 18, 0xFFFFFF, 9);
-                  spk_l2_ = MakeRect(eye_l_, 42, 48, 9,  9,  0xE0F2FE, 5);
-                  spk_r1_ = MakeRect(eye_r_, 12, 12, 18, 18, 0xFFFFFF, 9);
-                  spk_r2_ = MakeRect(eye_r_, 42, 48, 9,  9,  0xE0F2FE, 5);
+                  spk_l1_ = MakeRect(eye_l_, 11, 10, 16, 16, 0xFFFFFF, 8);
+                  spk_l2_ = MakeRect(eye_l_, 39, 42, 8,  8,  0xE0F2FE, 4);
+                  spk_r1_ = MakeRect(eye_r_, 11, 10, 16, 16, 0xFFFFFF, 8);
+                  spk_r2_ = MakeRect(eye_r_, 39, 42, 8,  8,  0xE0F2FE, 4);
 
-                  blush_l_ = MakeRect(stage_, 16, 128, 34, 15, 0xFF6B9E, 8, LV_OPA_60);
-                  blush_r_ = MakeRect(stage_, 190, 128, 34, 15, 0xFF6B9E, 8, LV_OPA_60);
+                  blush_l_ = MakeRect(stage_, 16, 108, 32, 13, 0xFF6B9E, 7, LV_OPA_60);
+                  blush_r_ = MakeRect(stage_, 192, 108, 32, 13, 0xFF6B9E, 7, LV_OPA_60);
 
-                  mouth_ = MakeRect(stage_, 104, 140, 32, 10, 0xFF85A2, 8);
+                  mouth_ = MakeRect(stage_, 104, 124, 32, 9, 0xFF85A2, 5);
 
                   static const uint32_t kBarColors[11] = {
                       0xFF6B9E, 0xFB923C, 0xFACC15, 0x4ADE80, 0x2DD4BF,
                       0x38BDF8, 0x818CF8, 0xC084FC, 0xF472B6, 0x34D399, 0xFBBF24
                   };
                   for (int i = 0; i < 11; ++i) {
-                      eq_bars_[i] = MakeRect(stage_, 22 + i * 18, 145, 12, 10, kBarColors[i], 6);
+                      eq_bars_[i] = MakeRect(stage_, 22 + i * 18, 128, 12, 10, kBarColors[i], 6);
                       SetObjVisible(eq_bars_[i], false);
                   }
 
-                  sub_box_ = MakeRect(root_, 6, 182, 228, 52, 0x1E293B, 14, LV_OPA_80);
+                  // 下方 20% (y=192..240, 240x48) 独立语音字幕坞，与上方 80% 舞台彻底分区零遮挡
+                  sub_box_ = MakeRect(root_, 0, kStageHeight, kWidth, kDockHeight, 0x162033, 0, LV_OPA_COVER);
+                  MakeRect(sub_box_, 0, 0, kWidth, 1, 0x334155, 0, LV_OPA_80);
                   sub_lbl_ = lv_label_create(sub_box_);
                   lv_obj_set_pos(sub_lbl_, 8, 5);
-                  lv_obj_set_size(sub_lbl_, 212, 42);
-                  lv_obj_set_style_text_color(sub_lbl_, lv_color_hex(0xFFFFFF), 0);
+                  lv_obj_set_size(sub_lbl_, 224, 40);
+                  lv_obj_set_style_text_color(sub_lbl_, lv_color_hex(0x94A3B8), 0);
                   lv_obj_set_style_text_align(sub_lbl_, LV_TEXT_ALIGN_CENTER, 0);
                   lv_label_set_long_mode(sub_lbl_, LV_LABEL_LONG_WRAP);
                   if (cn_font) lv_obj_set_style_text_font(sub_lbl_, cn_font, 0);
                   lv_label_set_text(sub_lbl_, "");
-                  SetObjVisible(sub_box_, false);
+                  SetObjVisible(sub_box_, true);
 
                   ui_inited_ = true;
               }
@@ -590,7 +598,7 @@ jobs:
                       if (!u.empty()) {
                           shown_boot_url_ = true;
                           if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(20)) == pdPASS) {
-                              subtitle_ = "手机浏览器打开: " + u;
+                              subtitle_ = "手机遥控: " + u;
                               subtitle_dirty_ = true;
                               pin_banner_until_us_ = esp_timer_get_time() + 20000000LL;
                               xSemaphoreGive(mutex_);
@@ -617,16 +625,16 @@ jobs:
                   int skin = 0;
                   uint32_t e_hex = 0x38BDF8;
                   std::string emo = "neutral";
-                  std::string sub_text;
-                  bool do_sub_update = false;
-                  bool show_sub = false;
+                  std::string desired_sub;
+                  uint32_t desired_sub_hex = 0x94A3B8;
 
                   if (xSemaphoreTake(mutex_, pdMS_TO_TICKS(15)) == pdPASS) {
                       skin = chat_skin_;
                       e_hex = eye_hex_;
                       emo = emotion_;
-                      if (has_custom_media_ && custom_frame_count_ > 0 && psram_frames_ && front_buf_) {
-                          if (state == kDeviceStateIdle || lock_custom_in_chat_ || skin == 2) {
+                      // 仅当模式显式为 2（自定画面）时才展示图片/GIF；切回 0（灵动萌脸）或 1（彩虹声波）立即生效！
+                      if (skin == 2 && has_custom_media_ && custom_frame_count_ > 0 && psram_frames_ && front_buf_) {
+                          if (state == kDeviceStateIdle || lock_custom_in_chat_) {
                               show_custom = true;
                               if (custom_frame_count_ > 1 &&
                                   (now_us - last_frame_step_us_) >= static_cast<int64_t>(custom_frame_delay_ms_) * 1000LL) {
@@ -641,20 +649,38 @@ jobs:
                               }
                           }
                       }
-                      if (subtitle_dirty_) {
-                          sub_text = subtitle_;
-                          subtitle_dirty_ = false;
-                          do_sub_update = true;
-                      }
+                      subtitle_dirty_ = false;
                       bool banner_pinned = (now_us < pin_banner_until_us_);
-                      show_sub = banner_pinned ||
-                                 ((state == kDeviceStateListening || state == kDeviceStateSpeaking) && !subtitle_.empty()) ||
-                                 (!subtitle_.empty() && (now_us - last_subtitle_us_) < 6000000LL);
+                      bool has_live_sub = banner_pinned ||
+                                          ((state == kDeviceStateListening || state == kDeviceStateSpeaking) && !subtitle_.empty()) ||
+                                          (!subtitle_.empty() && (now_us - last_subtitle_us_) < 6000000LL);
+                      if (has_live_sub) {
+                          desired_sub = subtitle_;
+                          desired_sub_hex = banner_pinned ? 0xBAE6FD : 0xFFFFFF;
+                      } else if (state == kDeviceStateListening) {
+                          desired_sub = "正在聆听…";
+                          desired_sub_hex = 0x38BDF8;
+                      } else if (state == kDeviceStateSpeaking) {
+                          desired_sub = "小智回应中…";
+                          desired_sub_hex = 0xFFFFFF;
+                      } else {
+                          desired_sub = "说「你好小智」唤醒我";
+                          desired_sub_hex = 0x94A3B8;
+                      }
                       xSemaphoreGive(mutex_);
                   }
 
-                  if (do_sub_update && sub_lbl_) lv_label_set_text(sub_lbl_, sub_text.c_str());
-                  SetObjVisible(sub_box_, show_sub);
+                  SetObjVisible(sub_box_, true);
+                  if (sub_lbl_) {
+                      if (desired_sub != rendered_sub_) {
+                          rendered_sub_ = desired_sub;
+                          lv_label_set_text(sub_lbl_, rendered_sub_.c_str());
+                      }
+                      if (desired_sub_hex != rendered_sub_hex_) {
+                          rendered_sub_hex_ = desired_sub_hex;
+                          lv_obj_set_style_text_color(sub_lbl_, lv_color_hex(rendered_sub_hex_), 0);
+                      }
+                  }
 
                   if (show_custom && custom_img_) {
                       SetObjVisible(custom_img_, true);
@@ -686,11 +712,11 @@ jobs:
                           SetObjVisible(eq_bars_[i], true);
                           int wave = ((tick_ms / 45 + i * 7) % 20);
                           int tri = (wave < 10) ? wave : (20 - wave);
-                          int amp = (state == kDeviceStateSpeaking) ? 105 :
-                                    (state == kDeviceStateListening ? 65 : 22);
-                          int h = 14 + (tri * amp) / 10;
+                          int amp = (state == kDeviceStateSpeaking) ? 86 :
+                                    (state == kDeviceStateListening ? 54 : 20);
+                          int h = 12 + (tri * amp) / 10;
                           lv_obj_set_size(eq_bars_[i], 13, h);
-                          lv_obj_set_pos(eq_bars_[i], 21 + i * 18, 165 - h);
+                          lv_obj_set_pos(eq_bars_[i], 21 + i * 18, 160 - h);
                       }
                       return;
                   }
@@ -718,36 +744,36 @@ jobs:
                   if (is_think) {
                       int p = (tick_ms / 120) % 16;
                       look_x = (p < 8) ? (p - 4) * 3 : (12 - p) * 3;
-                      look_y = -6;
+                      look_y = -5;
                   } else if (state == kDeviceStateIdle) {
                       uint32_t look_seg = (tick_ms / 2200) % 5;
                       if (look_seg == 1) look_x = -8;
                       else if (look_seg == 3) look_x = 8;
                   }
 
-                  int ew = is_surprised ? 74 : 68;
-                  int eh = 84, ey = 36 + look_y, rad = 26;
-                  if (blinking) { eh = 8; ey = 74; rad = 4; }
-                  else if (is_sleepy) { eh = 22; ey = 68; rad = 10; }
-                  else if (is_happy) { eh = 54; ey = 48; rad = 28; }
-                  else if (is_surprised) { eh = 92; ey = 30; rad = 34; }
+                  int ew = is_surprised ? 70 : 64;
+                  int eh = 72, ey = 28 + look_y, rad = 24;
+                  if (blinking) { eh = 8; ey = 60; rad = 4; }
+                  else if (is_sleepy) { eh = 20; ey = 56; rad = 10; }
+                  else if (is_happy) { eh = 46; ey = 40; rad = 24; }
+                  else if (is_surprised) { eh = 80; ey = 22; rad = 30; }
 
                   lv_obj_set_size(eye_l_, ew, eh);
                   lv_obj_set_size(eye_r_, ew, eh);
-                  lv_obj_set_pos(eye_l_, 32 + look_x, ey);
-                  lv_obj_set_pos(eye_r_, 140 + look_x, ey);
+                  lv_obj_set_pos(eye_l_, 34 + look_x, ey);
+                  lv_obj_set_pos(eye_r_, 142 + look_x, ey);
                   lv_obj_set_style_radius(eye_l_, rad, 0);
                   lv_obj_set_style_radius(eye_r_, rad, 0);
 
-                  bool show_spk = (!blinking && eh > 30);
+                  bool show_spk = (!blinking && eh > 28);
                   SetObjVisible(spk_l1_, show_spk);
                   SetObjVisible(spk_l2_, show_spk);
                   SetObjVisible(spk_r1_, show_spk);
                   SetObjVisible(spk_r2_, show_spk);
                   if (show_spk) {
-                      int sx = 12 + (look_x / 2);
-                      lv_obj_set_pos(spk_l1_, sx, 10);
-                      lv_obj_set_pos(spk_r1_, sx, 10);
+                      int sx = 11 + (look_x / 2);
+                      lv_obj_set_pos(spk_l1_, sx, 9);
+                      lv_obj_set_pos(spk_r1_, sx, 9);
                   }
 
                   if (state == kDeviceStateListening) {
@@ -760,7 +786,7 @@ jobs:
                               int tr = (wv < 7) ? wv : (14 - wv);
                               int bh = 8 + tr * 4;
                               lv_obj_set_size(eq_bars_[i], 11, bh);
-                              lv_obj_set_pos(eq_bars_[i], 22 + i * 18, 166 - bh);
+                              lv_obj_set_pos(eq_bars_[i], 22 + i * 18, 158 - bh);
                           }
                       }
                   } else {
@@ -769,16 +795,16 @@ jobs:
                       if (state == kDeviceStateSpeaking) {
                           int talk_p = (tick_ms / 55) % 12;
                           int open_amt = (talk_p < 6) ? talk_p : (12 - talk_p);
-                          int mw = 28 + open_amt * 3;
-                          int mh = 8 + open_amt * 5;
+                          int mw = 26 + open_amt * 3;
+                          int mh = 8 + open_amt * 4;
                           lv_obj_set_size(mouth_, mw, mh);
-                          lv_obj_set_pos(mouth_, 120 - mw / 2, 138 - mh / 4);
+                          lv_obj_set_pos(mouth_, 120 - mw / 2, 124 - mh / 4);
                           lv_obj_set_style_radius(mouth_, mh / 2, 0);
                       } else {
-                          int mw = is_happy ? 42 : 28;
-                          int mh = is_happy ? 14 : 8;
+                          int mw = is_happy ? 40 : 28;
+                          int mh = is_happy ? 13 : 8;
                           lv_obj_set_size(mouth_, mw, mh);
-                          lv_obj_set_pos(mouth_, 120 - mw / 2, 138);
+                          lv_obj_set_pos(mouth_, 120 - mw / 2, 124);
                           lv_obj_set_style_radius(mouth_, mh / 2, 0);
                       }
                   }
@@ -1061,191 +1087,336 @@ jobs:
               }
 
               static inline const char kMobileHtml[] = R"HTML(<!DOCTYPE html>
-          <html lang="zh-CN"><head><meta charset="utf-8">
+          <html lang="zh-CN">
+          <head>
+          <meta charset="utf-8">
           <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-          <title>小智陪伴机器人·魔法屏幕遥控台</title>
+          <title>小智陪伴机器人 · 控制台</title>
           <style>
-          *{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
-          body{margin:0;background:#FFF5F8;color:#334155;padding:12px 12px 40px}
-          .hd{background:linear-gradient(135deg,#FF7EB3,#7AF0D8);padding:16px;border-radius:18px;color:#0F172A;box-shadow:0 6px 18px rgba(255,126,179,.22);margin-bottom:12px}
-          .hd h1{margin:0;font-size:19px}.hd p{margin:4px 0 0;font-size:12px;opacity:.85}
-          .tabs{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:12px}
-          .tab{background:#fff;border:2px solid #FBCFE8;border-radius:12px;padding:9px 4px;text-align:center;font-size:12px;font-weight:700;cursor:pointer}
-          .tab.on{background:#EC4899;color:#fff;border-color:#EC4899}
-          .card{background:#fff;border-radius:18px;padding:14px;box-shadow:0 4px 14px rgba(0,0,0,.05);display:none}
-          .card.on{display:block}
-          .card2{background:#fff;border-radius:18px;padding:14px;box-shadow:0 4px 14px rgba(0,0,0,.05);margin-top:12px}
-          .card2 h3{margin:0 0 4px;font-size:15px}
-          canvas{width:240px;height:240px;border-radius:16px;border:3px solid #F9A8D4;display:block;margin:8px auto;background:#0B1020;touch-action:none}
-          .btn{display:block;width:100%;padding:12px;border:none;border-radius:12px;background:linear-gradient(135deg,#EC4899,#8B5CF6);color:#fff;font-size:15px;font-weight:700;margin-top:10px;cursor:pointer}
-          .btn.sec{background:#0EA5E9;margin-top:8px}.btn.ghost{background:#F1F5F9;color:#334155}
-          .grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}
-          .grid5{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-top:8px}
-          .chip{padding:9px 6px;border-radius:10px;border:1px solid #E2E8F0;background:#F8FAFC;font-size:13px;font-weight:600;text-align:center;cursor:pointer}
-          textarea,input[type=text]{width:100%;border:2px solid #E2E8F0;border-radius:12px;padding:10px;font-size:15px;margin-top:6px}
-          label{font-size:13px;font-weight:700;display:block;margin-top:10px}
-          select{width:100%;border:2px solid #E2E8F0;border-radius:12px;padding:10px;font-size:15px;margin-top:6px;background:#fff}
-          #toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:#0F172A;color:#fff;padding:9px 18px;border-radius:99px;font-size:13px;display:none;z-index:99}
-          </style></head><body>
-          <div class="hd"><h1>✨ 魔法屏幕与动作遥控台</h1><p>照片 · 动态GIF · 彩色留言卡 · 宝贝涂鸦 · 15动作遥控 · 自编编排 · OTA升级</p></div>
-          <div class="tabs">
-            <div class="tab on" onclick="sw(0)">📸 照片/动图</div>
-            <div class="tab" onclick="sw(1)">💌 留言海报</div>
-            <div class="tab" onclick="sw(2)">🎨 手指涂鸦</div>
-            <div class="tab" onclick="sw(3)">🤖 萌脸/遥控</div>
+          :root{
+            --bg:#F4F5F7;--surface:#FFFFFF;--subtle:#F8FAFC;--border:#E2E8F0;--border-strong:#CBD5E1;
+            --ink:#0F172A;--ink2:#475569;--muted:#64748B;--accent:#0369A1;--accent-soft:#E0F2FE;--accent-ink:#075985;
+            --lcd:#0B1020;--dock:#162033;--ok:#047857;--err:#B91C1C;
+          }
+          *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+          ::selection{background:var(--accent-soft);color:var(--ink)}
+          body{margin:0;background:var(--bg);color:var(--ink);caret-color:var(--accent);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;font-size:14px;line-height:1.5;font-variant-numeric:tabular-nums;padding:12px 12px 92px}
+          .shell{max-width:430px;margin:0 auto}
+          .live-deck{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:14px;display:grid;grid-template-columns:136px 1fr;gap:14px;align-items:center}
+          .lcd-bezel{width:136px;height:136px;padding:8px;border-radius:16px;background:#1E293B}
+          .lcd-canvas{width:120px;height:120px;border-radius:10px;display:block;background:var(--lcd)}
+          .deck-ctrl{min-width:0;display:flex;flex-direction:column;gap:9px}
+          .deck-head{display:flex;align-items:center;justify-content:space-between;gap:6px}
+          .deck-title{font-size:15px;font-weight:700;letter-spacing:-0.02em;margin:0}
+          .status-dot{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:600;color:var(--ok)}
+          .status-dot::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--ok)}
+          .seg3{display:grid;grid-template-columns:repeat(3,1fr);background:var(--subtle);border:1px solid var(--border);border-radius:10px;padding:2px;gap:2px}
+          .seg-btn{border:none;background:transparent;color:var(--ink2);font-size:12px;font-weight:600;padding:7px 6px;border-radius:8px;cursor:pointer;transition:background-color .15s,color .15s}
+          .seg-btn.on{background:var(--ink);color:#FFF}
+          .deck-meta{font-size:12px;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+          .panel{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:16px;margin-top:12px}
+          .panel h2{margin:0 0 4px;font-size:16px;font-weight:700;letter-spacing:-0.02em}
+          .panel p.sub{margin:0 0 12px;font-size:12px;color:var(--muted)}
+          .page{display:none}.page.on{display:block}
+          .subtabs{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:14px}
+          .subtab{border:1px solid var(--border);background:var(--subtle);color:var(--ink2);border-radius:10px;padding:8px 6px;font-size:12px;font-weight:600;text-align:center;cursor:pointer;transition:border-color .15s,background-color .15s,color .15s}
+          .subtab.on{background:var(--accent-soft);border-color:var(--accent);color:var(--accent-ink)}
+          .swatch-row{display:flex;align-items:center;gap:10px;margin-top:8px;flex-wrap:wrap}
+          .swatch{width:32px;height:32px;border-radius:50%;border:2px solid transparent;cursor:pointer;padding:0;transition:transform .15s}
+          .swatch.on{border-color:var(--ink);transform:scale(1.08)}
+          .stage-editor{width:240px;height:192px;margin:4px auto 12px;border-radius:12px;border:1px solid var(--border-strong);background:var(--lcd);display:block;touch-action:none}
+          .btn{width:100%;border:none;border-radius:12px;padding:12px 14px;font-size:14px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:8px;transition:opacity .15s}
+          .btn:active{opacity:.85}
+          .btn-primary{background:var(--ink);color:#FFF}
+          .btn-accent{background:var(--accent);color:#FFF}
+          .btn-secondary{background:var(--subtle);color:var(--ink);border:1px solid var(--border)}
+          .grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+          .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+          .act-tile{border:1px solid var(--border);background:var(--subtle);color:var(--ink);border-radius:12px;padding:11px 10px;font-size:13px;font-weight:600;text-align:left;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:4px;transition:border-color .15s,background-color .15s}
+          .act-tile.on{background:var(--accent-soft);border-color:var(--accent);color:var(--accent-ink)}
+          .act-tag{font-size:12px;font-weight:500;color:var(--muted)}
+          .act-tile.on .act-tag{color:var(--accent-ink)}
+          label.field{display:flex;align-items:center;justify-content:space-between;font-size:13px;font-weight:600;color:var(--ink);margin:12px 0 6px}
+          label.field span.val{color:var(--accent-ink);font-weight:700}
+          input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:6px;background:#E2E8F0;border-radius:99px;outline:none}
+          input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;height:20px;border-radius:50%;background:var(--ink);border:2px solid #FFF;box-shadow:0 1px 4px rgba(15,23,42,.25);cursor:pointer}
+          textarea,input[type=text],select{width:100%;border:1px solid var(--border-strong);border-radius:10px;padding:9px 11px;font-size:14px;font-family:inherit;color:var(--ink);background:var(--surface)}
+          textarea:focus,input[type=text]:focus,select:focus{outline:2px solid var(--accent);outline-offset:1px;border-color:transparent}
+          .chk-row{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:500;color:var(--ink2);margin-top:10px;cursor:pointer}
+          details.fold{margin-top:12px;border-top:1px solid var(--border);padding-top:10px}
+          details.fold summary{list-style:none;cursor:pointer;font-size:13px;font-weight:600;color:var(--ink2);display:flex;align-items:center;justify-content:space-between}
+          details.fold summary::-webkit-details-marker{display:none}
+          details.fold summary::after{content:"展开";font-size:12px;color:var(--accent-ink)}
+          details.fold[open] summary::after{content:"收起"}
+          .ota-box{border:1px dashed var(--border-strong);background:var(--subtle);border-radius:12px;padding:14px;text-align:center;cursor:pointer}
+          .progress-track{height:8px;background:#E2E8F0;border-radius:99px;overflow:hidden;margin:10px 0 6px}
+          .progress-fill{height:100%;width:0%;background:var(--accent);transition:width .18s}
+          .bottom-nav{position:fixed;left:50%;bottom:12px;transform:translateX(-50%);width:calc(100% - 24px);max-width:430px;background:rgba(255,255,255,.95);backdrop-filter:blur(12px);border:1px solid var(--border);border-radius:16px;padding:5px;display:grid;grid-template-columns:repeat(3,1fr);gap:4px;z-index:40}
+          .nav-item{border:none;background:transparent;color:var(--muted);border-radius:12px;padding:8px 6px;font-size:12px;font-weight:600;display:flex;flex-direction:column;align-items:center;gap:3px;cursor:pointer;transition:background-color .15s,color .15s}
+          .nav-item svg{width:18px;height:18px;stroke-width:1.8}
+          .nav-item.on{background:var(--ink);color:#FFF}
+          #toast{position:fixed;top:14px;left:50%;transform:translateX(-50%);background:var(--ink);color:#FFF;padding:8px 16px;border-radius:99px;font-size:13px;font-weight:500;display:none;z-index:90;max-width:90%;text-align:center}
+          </style>
+          </head>
+          <body>
+          <div class="shell">
+            <section class="live-deck" aria-label="胸口屏幕实时状态与快速模式切换">
+              <div class="lcd-bezel">
+                <canvas class="lcd-canvas" id="simStage" width="240" height="240"></canvas>
+              </div>
+              <div class="deck-ctrl">
+                <div class="deck-head">
+                  <h1 class="deck-title">小智陪伴机器人</h1>
+                  <span class="status-dot" id="connDot">在线</span>
+                </div>
+                <div class="seg3" role="tablist" aria-label="屏幕主显示模式">
+                  <button class="seg-btn on" id="mode0" onclick="switchMode(0)">灵动萌脸</button>
+                  <button class="seg-btn" id="mode1" onclick="switchMode(1)">彩虹声波</button>
+                  <button class="seg-btn" id="mode2" onclick="switchMode(2)">自定画面</button>
+                </div>
+                <div class="deck-meta" id="deckSummary">上方80%画面 · 下方20%语音字幕</div>
+              </div>
+            </section>
+
+            <!-- 页面 1：屏幕装扮 -->
+            <main class="page on" id="page0">
+              <section class="panel">
+                <h2>屏幕画面装扮</h2>
+                <p class="sub">画面固定显示在屏幕上方 80%（240×192），下方 20% 专供对话字幕，绝不遮挡图片。</p>
+                <div class="subtabs">
+                  <button class="subtab on" onclick="swSub(0)">萌脸配色</button>
+                  <button class="subtab" onclick="swSub(1)">照片/GIF</button>
+                  <button class="subtab" onclick="swSub(2)">留言海报</button>
+                  <button class="subtab" onclick="swSub(3)">手绘涂鸦</button>
+                </div>
+
+                <div id="st0">
+                  <label class="field">大眼睛主题色 <span class="val" id="eyeName">晴空青</span></label>
+                  <div class="swatch-row" id="eyeSwatches">
+                    <button class="swatch on" data-hex="3718648" style="background:#38BDF8" onclick="pickEye(0,0x38BDF8,'#38BDF8','晴空青')" aria-label="晴空青"></button>
+                    <button class="swatch" data-hex="16739230" style="background:#FF6B9E" onclick="pickEye(1,0xFF6B9E,'#FF6B9E','樱花粉')" aria-label="樱花粉"></button>
+                    <button class="swatch" data-hex="12617980" style="background:#C084FC" onclick="pickEye(2,0xC084FC,'#C084FC','星云紫')" aria-label="星云紫"></button>
+                    <button class="swatch" data-hex="16436245" style="background:#FACC15" onclick="pickEye(3,0xFACC15,'#FACC15','暖阳金')" aria-label="暖阳金"></button>
+                    <button class="swatch" data-hex="4906624" style="background:#4ADE80" onclick="pickEye(4,0x4ADE80,'#4ADE80','薄荷绿')" aria-label="薄荷绿"></button>
+                  </div>
+                  <label class="field" style="margin-top:16px">内置动态屏保（点击直接上屏）</label>
+                  <div class="grid3">
+                    <button class="act-tile" onclick="presetAnim('heart')"><span>跳动爱心</span></button>
+                    <button class="act-tile" onclick="presetAnim('clock')"><span>数字时钟</span></button>
+                    <button class="act-tile" onclick="presetAnim('star')"><span>晚安星月</span></button>
+                  </div>
+                </div>
+
+                <div id="st1" style="display:none">
+                  <canvas class="stage-editor" id="cv0" width="240" height="192"></canvas>
+                  <input type="file" id="fimg" accept="image/*" multiple style="display:none" onchange="onFiles(this.files)">
+                  <div class="grid2">
+                    <button class="btn btn-secondary" onclick="document.getElementById('fimg').click()">选照片 / 动图</button>
+                    <button class="btn btn-accent" onclick="sendFrames()">立即投送上屏</button>
+                  </div>
+                  <details class="fold">
+                    <summary>帧率、对话保持与色彩校准</summary>
+                    <label class="field">动图/多图轮播间隔 <span class="val"><span id="spv">200</span> ms</span></label>
+                    <input type="range" id="spr" min="80" max="2000" step="40" value="200" oninput="document.getElementById('spv').innerText=this.value">
+                    <label class="chk-row"><input type="checkbox" id="lk0" checked onchange="syncKeepChat(this.checked)"> 语音对话时上方继续保持显示该画面</label>
+                    <button class="btn btn-secondary" style="margin-top:10px" onclick="flipSwap()">若画面颜色反相点此一键校准</button>
+                  </details>
+                </div>
+
+                <div id="st2" style="display:none">
+                  <canvas class="stage-editor" id="cv1" width="240" height="192"></canvas>
+                  <textarea id="msg" rows="2" oninput="drawCard()">糖糖宝贝早安！
+          今天也是超棒的一天</textarea>
+                  <div class="swatch-row" style="justify-content:space-between;margin:10px 0 12px">
+                    <div style="display:flex;gap:8px" id="bgSwatches">
+                      <button class="swatch on" style="width:26px;height:26px;background:#E85D75" onclick="setBg(0,this)" aria-label="蜜桃"></button>
+                      <button class="swatch" style="width:26px;height:26px;background:#0284C7" onclick="setBg(1,this)" aria-label="晴空"></button>
+                      <button class="swatch" style="width:26px;height:26px;background:#7C3AED" onclick="setBg(2,this)" aria-label="星紫"></button>
+                      <button class="swatch" style="width:26px;height:26px;background:#059669" onclick="setBg(3,this)" aria-label="薄荷"></button>
+                      <button class="swatch" style="width:26px;height:26px;background:#1E293B" onclick="setBg(4,this)" aria-label="夜空"></button>
+                    </div>
+                    <input type="range" id="fsz" min="16" max="36" value="22" style="width:96px" oninput="drawCard()" aria-label="字号大小">
+                  </div>
+                  <button class="btn btn-accent" onclick="sendCanvas(document.getElementById('cv1'))">投送留言到屏幕</button>
+                </div>
+
+                <div id="st3" style="display:none">
+                  <canvas class="stage-editor" id="cv2" width="240" height="192"></canvas>
+                  <div class="swatch-row" id="pal" style="margin-bottom:12px"></div>
+                  <div class="grid2">
+                    <button class="btn btn-secondary" onclick="clrPad()">清空画板</button>
+                    <button class="btn btn-accent" onclick="sendCanvas(document.getElementById('cv2'))">投送画作上屏</button>
+                  </div>
+                </div>
+              </section>
+            </main>
+
+            <!-- 页面 2：动作遥控 -->
+            <main class="page" id="page1">
+              <section class="panel">
+                <h2>预设动作遥控</h2>
+                <p class="sub">点击立即执行双舵机动作，播完自动平滑归中并卸力静音。</p>
+                <div class="grid2">
+                  <button class="act-tile" onclick="act('wave_hello')"><span>热情招手</span><span class="act-tag">问候</span></button>
+                  <button class="act-tile" onclick="act('happy_dance')"><span>开心扭扭舞</span><span class="act-tag">舞蹈</span></button>
+                  <button class="act-tile" onclick="act('shy_peekaboo')"><span>害羞躲猫猫</span><span class="act-tag">卖萌</span></button>
+                  <button class="act-tile" onclick="act('look_around')"><span>左右找宝贝</span><span class="act-tag">张望</span></button>
+                  <button class="act-tile" onclick="act('raise_hand')"><span>举手抢答</span><span class="act-tag">互动</span></button>
+                  <button class="act-tile" onclick="act('cheer_celebrate')"><span>欢呼棒棒哒</span><span class="act-tag">夸奖</span></button>
+                  <button class="act-tile" onclick="act('shake_head')"><span>摇头说不</span><span class="act-tag">表达</span></button>
+                  <button class="act-tile" onclick="act('salute')"><span>小兵敬礼</span><span class="act-tag">礼貌</span></button>
+                  <button class="act-tile" onclick="act('sleepy_goodnight')"><span>犯困晚安</span><span class="act-tag">睡眠</span></button>
+                  <button class="act-tile" onclick="act('stand_center')"><span>立正归中</span><span class="act-tag">135°</span></button>
+                </div>
+                <details class="fold">
+                  <summary>自由姿态角度微调</summary>
+                  <label class="field">颈部左右角度 <span class="val"><span id="nv">135</span>°</span></label>
+                  <input type="range" id="ns" min="65" max="205" value="135" oninput="document.getElementById('nv').innerText=this.value" onchange="pose()">
+                  <label class="field">右臂上下角度 <span class="val"><span id="av">135</span>°</span></label>
+                  <input type="range" id="as" min="45" max="225" value="135" oninput="document.getElementById('av').innerText=this.value" onchange="pose()">
+                </details>
+              </section>
+
+              <section class="panel">
+                <h2>专属自编动作（11~15 号槽位）</h2>
+                <p class="sub">保存后支持点击直接播放，也可对小智语音说「做动作11」。</p>
+                <div class="grid2" id="slotBtns"></div>
+
+                <details class="fold" id="seqDrawer">
+                  <summary>录制或修改自编动作</summary>
+                  <label class="field">颈部角度（75~195°） <span class="val"><span id="cnv">135</span>°</span></label>
+                  <input type="range" id="cns" min="75" max="195" value="135" oninput="document.getElementById('cnv').innerText=this.value;poseDebounced()">
+                  <label class="field">右臂角度（75~195°） <span class="val"><span id="cav">135</span>°</span></label>
+                  <input type="range" id="cas" min="75" max="195" value="135" oninput="document.getElementById('cav').innerText=this.value;poseDebounced()">
+                  <label class="field">单步耗时 <span class="val"><span id="cmv">300</span> ms</span></label>
+                  <input type="range" id="cms" min="150" max="1200" step="50" value="300" oninput="document.getElementById('cmv').innerText=this.value">
+                  <div class="grid3" style="margin-top:12px">
+                    <button class="btn btn-secondary" onclick="addFrame()">加关键帧</button>
+                    <button class="btn btn-secondary" onclick="previewSeq()">试播</button>
+                    <button class="btn btn-secondary" onclick="clearSeq()">清空</button>
+                  </div>
+                  <div id="frameList" style="font-size:12px;color:var(--muted);margin:10px 0">暂无关键帧（最多 8 步）</div>
+                  <div class="grid2">
+                    <select id="slotSel" aria-label="保存槽位">
+                      <option value="11">保存到 11 号槽</option>
+                      <option value="12">保存到 12 号槽</option>
+                      <option value="13">保存到 13 号槽</option>
+                      <option value="14">保存到 14 号槽</option>
+                      <option value="15">保存到 15 号槽</option>
+                    </select>
+                    <input type="text" id="seqName" maxlength="12" value="宝贝专属动作" aria-label="动作名称">
+                  </div>
+                  <button class="btn btn-primary" style="margin-top:10px" onclick="saveSeq()">保存到机器人闪存</button>
+                </details>
+              </section>
+            </main>
+
+            <!-- 页面 3：系统设置 -->
+            <main class="page" id="page2">
+              <section class="panel">
+                <h2>外放音量</h2>
+                <label class="field" style="margin-top:4px">当前感知音量 <span class="val"><span id="vv">60</span>%</span></label>
+                <input type="range" id="vs" min="0" max="100" step="1" value="60" oninput="document.getElementById('vv').innerText=this.value" onchange="setVol(this.value)">
+                <div class="grid3" style="margin-top:10px">
+                  <button class="act-tile" onclick="setVol(20)"><span>轻柔</span><span class="act-tag">20%</span></button>
+                  <button class="act-tile" onclick="setVol(60)"><span>适中</span><span class="act-tag">60%</span></button>
+                  <button class="act-tile" onclick="setVol(100)"><span>洪亮</span><span class="act-tag">100%</span></button>
+                </div>
+              </section>
+
+              <section class="panel">
+                <h2>待机自动息屏</h2>
+                <p class="sub">当前生效：<span id="sst">读取中…</span></p>
+                <div class="grid2" id="sleepGrid">
+                  <button class="act-tile" data-s="30" data-f="0" onclick="setSleep(30,0)"><span>30 秒息屏</span><span class="act-tag">全黑</span></button>
+                  <button class="act-tile" data-s="60" data-f="0" onclick="setSleep(60,0)"><span>60 秒息屏</span><span class="act-tag">默认</span></button>
+                  <button class="act-tile" data-s="180" data-f="0" onclick="setSleep(180,0)"><span>3 分钟息屏</span><span class="act-tag">全黑</span></button>
+                  <button class="act-tile" data-s="60" data-f="10" onclick="setSleep(60,10)"><span>防充电宝断电</span><span class="act-tag">10%微光</span></button>
+                  <button class="act-tile" data-s="0" data-f="0" style="grid-column:1/3" onclick="setSleep(0,0)"><span>保持屏幕常亮</span><span class="act-tag">不息屏</span></button>
+                </div>
+              </section>
+
+              <section class="panel">
+                <h2>无线隔空升级（OTA）</h2>
+                <p class="sub">同时兼容独立升级包（app-only.bin）与 16MB 合并底包（merged-binary.bin，网页会自动切片提取主程序镜像）。</p>
+                <input type="file" id="fota" accept=".bin,application/octet-stream" style="display:none" onchange="onOtaFile(this.files[0])">
+                <div class="ota-box" onclick="document.getElementById('fota').click()">
+                  <div style="font-weight:600;color:var(--ink)" id="otaFileName">点击选择固件 .bin 文件</div>
+                  <div style="font-size:12px;color:var(--muted);margin-top:3px">校验通过后写入升级槽并自动重启</div>
+                </div>
+                <div class="progress-track"><div class="progress-fill" id="otaBar"></div></div>
+                <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--muted);margin-bottom:10px">
+                  <span id="otaMsg">等待选择文件</span>
+                  <span><span id="otaPct">0</span>%</span>
+                </div>
+                <button class="btn btn-primary" onclick="doOta()">开始无线升级</button>
+              </section>
+            </main>
           </div>
 
-          <div class="card on" id="c0">
-            <canvas id="cv0" width="240" height="240"></canvas>
-            <input type="file" id="fimg" accept="image/*" multiple style="display:none" onchange="onFiles(this.files)">
-            <button class="btn sec" onclick="document.getElementById('fimg').click()">📂 选手机照片 / GIF动图 / 多图相册</button>
-            <label>动画/轮播速度：<span id="spv">200</span> 毫秒/帧</label>
-            <input type="range" min="80" max="2000" step="40" value="200" style="width:100%" oninput="spv.innerText=this.value">
-            <label style="display:flex;align-items:center;gap:6px;font-weight:600"><input type="checkbox" id="lk0"> 语音聊天时也一直保持显示这张图</label>
-            <button class="btn" onclick="sendFrames()">🚀 一键投送到机器人屏幕</button>
-            <label>一键内置动态屏保：</label>
-            <div class="grid2">
-              <div class="chip" onclick="presetAnim('heart')">💖 跳动彩虹爱心</div>
-              <div class="chip" onclick="presetAnim('clock')">⏰ 卡通大字时钟</div>
-              <div class="chip" onclick="presetAnim('star')">🌙 晚安眨眼星星</div>
-              <div class="chip" onclick="clearCustom()">👀 恢复灵动大眼脸</div>
-            </div>
-          </div>
-
-          <div class="card" id="c1">
-            <canvas id="cv1" width="240" height="240"></canvas>
-            <label>输入给宝贝的小纸条（支持手机自带彩色 Emoji）：</label>
-            <textarea id="msg" rows="3" oninput="drawCard()">👑 糖糖宝贝早安！
-          今天也是超棒的一天 🍓✨</textarea>
-            <label>选择海报配色：</label>
-            <div class="grid5">
-              <div class="chip" style="background:#FF7EB3;color:#fff" onclick="setBg(0)">蜜桃</div>
-              <div class="chip" style="background:#38BDF8;color:#fff" onclick="setBg(1)">晴空</div>
-              <div class="chip" style="background:#A855F7;color:#fff" onclick="setBg(2)">星紫</div>
-              <div class="chip" style="background:#10B981;color:#fff" onclick="setBg(3)">薄荷</div>
-              <div class="chip" style="background:#0F172A;color:#fff" onclick="setBg(4)">夜空</div>
-            </div>
-            <label>字号大小：</label>
-            <input type="range" id="fsz" min="18" max="44" value="26" style="width:100%" oninput="drawCard()">
-            <button class="btn" onclick="sendCanvas(cv1)">💌 立即弹到机器人脸上</button>
-          </div>
-
-          <div class="card" id="c2">
-            <canvas id="cv2" width="240" height="240"></canvas>
-            <div class="grid5" id="pal"></div>
-            <div class="grid2">
-              <button class="btn ghost" onclick="clrPad()">🧹 清空画板</button>
-              <button class="btn" style="margin-top:8px" onclick="sendCanvas(cv2)">🎨 投送画作上屏</button>
-            </div>
-          </div>
-
-          <div class="card" id="c3">
-            <label>语音聊天时的屏幕模式：</label>
-            <div class="grid2">
-              <div class="chip" onclick="setCfg(0,-1)">👀 灵动眨眼大萌脸</div>
-              <div class="chip" onclick="setCfg(1,-1)">🎵 炫彩彩虹声波</div>
-            </div>
-            <label>给大眼睛换颜色：</label>
-            <div class="grid5">
-              <div class="chip" style="background:#38BDF8;color:#fff" onclick="setCfg(-1,0x38BDF8)">天青</div>
-              <div class="chip" style="background:#FF6B9E;color:#fff" onclick="setCfg(-1,0xFF6B9E)">樱粉</div>
-              <div class="chip" style="background:#C084FC;color:#fff" onclick="setCfg(-1,0xC084FC)">星紫</div>
-              <div class="chip" style="background:#FACC15;color:#000" onclick="setCfg(-1,0xFACC15)">暖金</div>
-              <div class="chip" style="background:#4ADE80;color:#000" onclick="setCfg(-1,0x4ADE80)">薄荷</div>
-            </div>
-            <label>遥控机器人做 15 套动作（含 11~15 号自编）：</label>
-            <div class="grid2">
-              <div class="chip" onclick="act('wave_hello')">👋 热情招手</div>
-              <div class="chip" onclick="act('happy_dance')">💃 开心扭扭舞</div>
-              <div class="chip" onclick="act('shy_peekaboo')">🙈 害羞躲猫猫</div>
-              <div class="chip" onclick="act('look_around')">👀 左右找宝贝</div>
-              <div class="chip" onclick="act('raise_hand')">🙋 举手抢答</div>
-              <div class="chip" onclick="act('cheer_celebrate')">🎉 欢呼棒棒哒</div>
-              <div class="chip" onclick="act('shake_head')">🙅 摇头说不</div>
-              <div class="chip" onclick="act('salute')">🫡 小兵敬礼</div>
-              <div class="chip" onclick="act('sleepy_goodnight')">😴 犯困晚安</div>
-              <div class="chip" onclick="act('stand_center')">🎯 立正归中</div>
-            </div>
-            <label>自定义动作槽位（11~15 号，网页编排保存后自动生成点播按钮）：</label>
-            <div class="grid5" id="slotBtns"></div>
-            <label>自由拖动脖子 (<span id="nv">135</span>°) 与右手 (<span id="av">135</span>°)：</label>
-            <input type="range" id="ns" min="65" max="205" value="135" style="width:100%" onchange="pose()" oninput="nv.innerText=this.value">
-            <input type="range" id="as" min="45" max="225" value="135" style="width:100%" onchange="pose()" oninput="av.innerText=this.value">
-            <button class="btn ghost" style="margin-top:14px" onclick="flipSwap()">🔄 若投图颜色偏色点此一键校准</button>
-          </div>
-          <div class="card2">
-            <h3>🛠️ 自定义舵机动作编排器（11~15 号槽位）</h3>
-            <label>颈部角度：<span id="cnv">135</span>°（安全范围 75~195）</label>
-            <input type="range" id="cns" min="75" max="195" value="135" style="width:100%" oninput="cnv.innerText=this.value;poseDebounced()">
-            <label>右臂角度：<span id="cav">135</span>°（安全范围 75~195）</label>
-            <input type="range" id="cas" min="75" max="195" value="135" style="width:100%" oninput="cav.innerText=this.value;poseDebounced()">
-            <label>单步耗时：<span id="cmv">300</span> 毫秒（150~1200）</label>
-            <input type="range" id="cms" min="150" max="1200" step="50" value="300" style="width:100%" oninput="cmv.innerText=this.value">
-            <div class="grid2">
-              <button class="btn sec" onclick="addFrame()">➕ 添加当前姿势为关键帧</button>
-              <button class="btn ghost" onclick="clearSeq()">🧹 清空重编</button>
-            </div>
-            <button class="btn" onclick="previewSeq()">▶️ 试播当前编排</button>
-            <label>已添加关键帧（最多 8 步）：</label>
-            <div id="frameList" style="font-size:13px;line-height:1.9;color:#475569"></div>
-            <label>保存到槽位：</label>
-            <select id="slotSel">
-              <option value="11">11 号</option>
-              <option value="12">12 号</option>
-              <option value="13">13 号</option>
-              <option value="14">14 号</option>
-              <option value="15">15 号</option>
-            </select>
-            <label>动作中文名称：</label>
-            <input type="text" id="seqName" maxlength="12" value="宝贝专属动作">
-            <button class="btn sec" onclick="saveSeq()">💾 保存到机器人（永久写入闪存）</button>
-          </div>
-          <div class="card2">
-            <h3>🔊 音量调节</h3>
-            <label>当前音量：<span id="vv">--</span></label>
-            <input type="range" id="vs" min="0" max="100" step="1" value="60" style="width:100%" oninput="vv.innerText=this.value" onchange="setVol(this.value)">
-          </div>
-          <div class="card2">
-            <h3>🌙 自动息屏</h3>
-            <label>当前设置：<span id="sst">--</span></label>
-            <div class="grid2">
-              <div class="chip" onclick="setSleep(30,0)">30秒全黑息屏</div>
-              <div class="chip" onclick="setSleep(60,0)">60秒全黑息屏（默认）</div>
-              <div class="chip" onclick="setSleep(180,0)">3分钟全黑息屏</div>
-              <div class="chip" onclick="setSleep(60,10)">60秒微光防充电宝断电（底亮度10%）</div>
-              <div class="chip" style="grid-column:1/3" onclick="setSleep(0,0)">保持屏幕常亮</div>
-            </div>
-          </div>
-          <div class="card2">
-            <h3>📡 手机网页无线隔空升级（OTA）</h3>
-            <p style="font-size:12px;color:#64748B;margin:4px 0">请选择构建产物里的<b>独立主程序升级包 app-only.bin</b>；十几 MB 的合并底包(merged-binary.bin)会被直接拒绝。</p>
-            <input type="file" id="fota" accept=".bin,application/octet-stream">
-            <div style="background:#E2E8F0;border-radius:99px;height:14px;overflow:hidden;margin-top:10px">
-              <div id="otaBar" style="height:100%;width:0%;background:linear-gradient(90deg,#EC4899,#8B5CF6);transition:width .15s"></div>
-            </div>
-            <label>上传进度：<span id="otaPct">0</span>%</label>
-            <button class="btn" onclick="doOta()">🚀 开始无线升级（校验通过后 1 秒自动重启）</button>
-            <div id="otaMsg" style="font-size:13px;margin-top:8px;color:#0F172A"></div>
-          </div>
+          <nav class="bottom-nav" aria-label="主功能导航">
+            <button class="nav-item on" onclick="swPage(0)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="1.5"/><circle cx="15" cy="10" r="1.5"/><path d="M9 15c1.5 1.2 4.5 1.2 6 0"/></svg>
+              <span>屏幕装扮</span>
+            </button>
+            <button class="nav-item" onclick="swPage(1)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 3v4M7 7h10a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3v-7a3 3 0 0 1 3-3z"/><path d="M9 13h6"/></svg>
+              <span>动作遥控</span>
+            </button>
+            <button class="nav-item" onclick="swPage(2)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+              <span>系统设置</span>
+            </button>
+          </nav>
           <div id="toast"></div>
+
           <script>
-          let frames=[],bgIdx=0,pCol='#FF6B9E',drawing=false,lx=0,ly=0;
-          const bgs=[['#FF758C','#FF7EB3'],['#0284C7','#38BDF8'],['#6D28D9','#C084FC'],['#059669','#34D399'],['#0F172A','#1E293B']];
-          function tip(t){const e=document.getElementById('toast');e.innerText=t;e.style.display='block';setTimeout(()=>e.style.display='none',2200);}
-          function sw(n){document.querySelectorAll('.tab').forEach((e,i)=>e.classList.toggle('on',i===n));document.querySelectorAll('.card').forEach((e,i)=>e.classList.toggle('on',i===n));}
+          const STAGE_W=240,STAGE_H=192,FRAME_BYTES=STAGE_W*STAGE_H*2;
+          let curMode=0,eyeCss='#38BDF8',hasCustom=false,frames=[],bgIdx=0,pCol='#38BDF8',drawing=false,lx=0,ly=0,sending=false;
+          let simCustomCv=document.createElement('canvas');simCustomCv.width=STAGE_W;simCustomCv.height=STAGE_H;
+          const bgs=[['#E85D75','#F43F5E'],['#0284C7','#38BDF8'],['#6D28D9','#A855F7'],['#059669','#34D399'],['#0F172A','#334155']];
+
+          function tip(t){const e=document.getElementById('toast');e.innerText=t;e.style.display='block';clearTimeout(window._tt);window._tt=setTimeout(()=>e.style.display='none',2200);}
+          function swPage(n){document.querySelectorAll('.page').forEach((e,i)=>e.classList.toggle('on',i===n));document.querySelectorAll('.nav-item').forEach((e,i)=>e.classList.toggle('on',i===n));}
+          function swSub(n){document.querySelectorAll('.subtab').forEach((e,i)=>e.classList.toggle('on',i===n));for(let i=0;i<4;i++)document.getElementById('st'+i).style.display=(i===n?'block':'none');}
+
+          function updateModePills(){for(let i=0;i<3;i++)document.getElementById('mode'+i).classList.toggle('on',i===curMode);}
+
+          async function switchMode(m){
+            if(m===2 && !hasCustom){swPage(0);swSub(1);tip('请先选一张照片、海报或动态屏保投送哦');return;}
+            try{
+              await postSafe('/api/cfg?skin='+m,null,6000);
+              curMode=m;updateModePills();
+              tip(m===0?'已切回灵动大眼萌脸':(m===1?'已切换至彩虹声波':'已切换至自定义画面'));
+            }catch(e){tip('切换失败，请检查网络连接');}
+          }
+
+          async function pickEye(idx,hexNum,cssHex,name){
+            eyeCss=cssHex;curMode=0;updateModePills();
+            document.getElementById('eyeName').innerText=name;
+            document.querySelectorAll('#eyeSwatches .swatch').forEach((s,i)=>s.classList.toggle('on',i===idx));
+            try{await postSafe('/api/cfg?skin=0&color='+hexNum,null,6000);tip('眼睛已换为'+name);}catch(e){tip('设置失败');}
+          }
+
+          async function syncKeepChat(keep){
+            try{await postSafe('/api/cfg?keep_chat='+(keep?1:0),null,6000);}catch(e){}
+          }
+
           function to565(cv){
-            const d=cv.getContext('2d').getImageData(0,0,240,240).data,u=new Uint8Array(115200);
+            const d=cv.getContext('2d').getImageData(0,0,STAGE_W,STAGE_H).data,u=new Uint8Array(FRAME_BYTES);
             for(let i=0,j=0;i<d.length;i+=4,j+=2){
               const v=((d[i]&0xF8)<<8)|((d[i+1]&0xFC)<<3)|(d[i+2]>>3);
               u[j]=v&0xFF;u[j+1]=(v>>8)&0xFF;
             }
             return u;
           }
+
           function fitDraw(ctx,src,w,h){
-            ctx.fillStyle='#000';ctx.fillRect(0,0,240,240);
-            const s=Math.max(240/w,240/h),nw=w*s,nh=h*s;
-            ctx.drawImage(src,(240-nw)/2,(240-nh)/2,nw,nh);
+            ctx.fillStyle='#000';ctx.fillRect(0,0,STAGE_W,STAGE_H);
+            const s=Math.max(STAGE_W/w,STAGE_H/h),nw=w*s,nh=h*s;
+            ctx.drawImage(src,(STAGE_W-nw)/2,(STAGE_H-nh)/2,nw,nh);
           }
+
           async function onFiles(fl){
             if(!fl||!fl.length)return;
             frames=[];const cv=document.getElementById('cv0'),ctx=cv.getContext('2d');
@@ -1260,7 +1431,7 @@ jobs:
                   fitDraw(ctx,vf,vf.displayWidth,vf.displayHeight);vf.close();
                   frames.push(to565(cv));
                 }
-                tip('已提取 GIF 动图 '+frames.length+' 帧！点下方按钮投送');return;
+                tip('已提取动图 '+frames.length+' 帧，点右侧按钮投送');return;
               }catch(e){}
             }
             const lim=Math.min(fl.length,10);
@@ -1269,9 +1440,9 @@ jobs:
               fitDraw(ctx,bmp,bmp.width,bmp.height);bmp.close();
               frames.push(to565(cv));
             }
-            tip(frames.length>1?('已生成 '+frames.length+' 张轮播相册！'):'照片已就绪，点投送即可上屏！');
+            tip(frames.length>1?('已就绪 '+frames.length+' 张相册，点立即投送'):'照片裁剪就绪，点立即投送上屏');
           }
-          let sending=false;
+
           async function postSafe(u,body,ms){
             const c=new AbortController(),t=setTimeout(()=>c.abort(),ms||12000);
             try{
@@ -1280,145 +1451,283 @@ jobs:
               return r;
             }finally{clearTimeout(t);}
           }
-          async function sendRawList(list,delay,lock){
+
+          async function sendRawList(list,delay,lock,previewCv){
             if(!list||!list.length)return;
-            if(sending){tip('⏳ 正在传输上一组画面，请稍候…');return;}
+            if(sending){tip('正在传输上一组画面，请稍候');return;}
             sending=true;
             const snap=list.slice();
             try{
-              tip('正在投送到屏幕 (0/'+snap.length+')...');
+              tip('正在投送上屏 (0/'+snap.length+')...');
               await postSafe('/api/anim_init?count='+snap.length+'&delay='+delay+'&lock='+(lock?1:0),null,8000);
               for(let i=0;i<snap.length;i++){
-                tip('正在投送到屏幕 ('+(i+1)+'/'+snap.length+')...');
+                tip('正在投送上屏 ('+(i+1)+'/'+snap.length+')...');
                 await postSafe('/api/frame?idx='+i,snap[i],15000);
               }
-              tip('✨ 已成功亮在机器人屏幕上！');
+              if(previewCv)simCustomCv.getContext('2d').drawImage(previewCv,0,0,STAGE_W,STAGE_H);
+              hasCustom=true;curMode=2;updateModePills();
+              tip('已投送到机器人上方 80% 屏幕');
             }catch(e){
-              tip('⚠️ 传输繁忙或中断，请再点一次重试');
+              tip('传输繁忙或中断，请再点一次重试');
             }finally{
               sending=false;
             }
           }
+
           function sendFrames(){
-            if(!frames.length){tip('请先选一张照片或动图哦');return;}
-            sendRawList(frames,document.querySelector('#c0 input[type=range]').value,document.getElementById('lk0').checked);
+            if(!frames.length){tip('请先选择照片或动图');return;}
+            sendRawList(frames,document.getElementById('spr').value,document.getElementById('lk0').checked,document.getElementById('cv0'));
           }
-          function sendCanvas(cv){sendRawList([to565(cv)],500,document.getElementById('lk0').checked);}
-          function setBg(i){bgIdx=i;drawCard();}
+
+          function sendCanvas(cv){
+            sendRawList([to565(cv)],500,document.getElementById('lk0').checked,cv);
+          }
+
+          function setBg(i,el){
+            bgIdx=i;
+            document.querySelectorAll('#bgSwatches .swatch').forEach(s=>s.classList.remove('on'));
+            if(el)el.classList.add('on');
+            drawCard();
+          }
+
           function drawCard(){
-            const cv=document.getElementById('cv1'),ctx=cv.getContext('2d'),g=ctx.createLinearGradient(0,0,240,240);
+            const cv=document.getElementById('cv1'),ctx=cv.getContext('2d'),g=ctx.createLinearGradient(0,0,STAGE_W,STAGE_H);
             g.addColorStop(0,bgs[bgIdx][0]);g.addColorStop(1,bgs[bgIdx][1]);
-            ctx.fillStyle=g;ctx.fillRect(0,0,240,240);
-            ctx.strokeStyle='rgba(255,255,255,.35)';ctx.lineWidth=4;ctx.strokeRect(10,10,220,220);
-            const sz=parseInt(document.getElementById('fsz').value),lines=document.getElementById('msg').value.split('\n');
+            ctx.fillStyle=g;ctx.fillRect(0,0,STAGE_W,STAGE_H);
+            ctx.strokeStyle='rgba(255,255,255,.32)';ctx.lineWidth=3;ctx.strokeRect(10,10,STAGE_W-20,STAGE_H-20);
+            const sz=parseInt(document.getElementById('fsz').value,10),lines=document.getElementById('msg').value.split('\n');
             ctx.font='bold '+sz+'px sans-serif';ctx.fillStyle='#FFF';ctx.textAlign='center';ctx.textBaseline='middle';
-            const lh=sz*1.32,sy=120-((lines.length-1)*lh)/2;
-            lines.forEach((ln,i)=>ctx.fillText(ln,120,sy+i*lh,212));
+            const lh=sz*1.32,sy=(STAGE_H/2)-((lines.length-1)*lh)/2;
+            lines.forEach((ln,i)=>ctx.fillText(ln,STAGE_W/2,sy+i*lh,STAGE_W-28));
           }
+
           function presetAnim(tp){
-            const cv=document.getElementById('cv0'),ctx=cv.getContext('2d');frames=[];
+            const off=document.createElement('canvas');off.width=STAGE_W;off.height=STAGE_H;
+            const ctx=off.getContext('2d'),out=[];
             for(let f=0;f<8;f++){
-              ctx.fillStyle='#0B1020';ctx.fillRect(0,0,240,240);
+              ctx.fillStyle=tp==='clock'?'#172554':'#0B1020';ctx.fillRect(0,0,STAGE_W,STAGE_H);
+              ctx.textAlign='center';ctx.textBaseline='middle';
               if(tp==='heart'){
-                const s=56+Math.sin(f*Math.PI/4)*18;ctx.font=s+'px sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';
-                ctx.fillText('💖',120,105);ctx.font='bold 22px sans-serif';ctx.fillStyle='#F9A8D4';ctx.fillText('最爱宝贝啦 ✨',120,192);
+                const s=48+Math.sin(f*Math.PI/4)*14;ctx.font='bold '+Math.round(s)+'px sans-serif';ctx.fillStyle='#FB7185';
+                ctx.fillText('♥',120,74);ctx.font='bold 20px sans-serif';ctx.fillStyle='#FDE047';ctx.fillText('最爱宝贝啦',120,148);
               }else if(tp==='clock'){
                 const d=new Date(),hh=String(d.getHours()).padStart(2,'0'),mm=String(d.getMinutes()).padStart(2,'0');
-                ctx.fillStyle='#1E1B4B';ctx.fillRect(0,0,240,240);ctx.font='bold 56px sans-serif';ctx.fillStyle='#38BDF8';ctx.textAlign='center';
-                ctx.fillText(hh+(f%2?':':' ')+mm,120,115);ctx.font='bold 20px sans-serif';ctx.fillStyle='#FDE047';ctx.fillText('🌟 快乐每一天 🌟',120,180);
+                ctx.font='bold 50px sans-serif';ctx.fillStyle='#38BDF8';
+                ctx.fillText(hh+(f%2?':':' ')+mm,120,80);ctx.font='bold 18px sans-serif';ctx.fillStyle='#BAE6FD';ctx.fillText('快乐陪伴每一天',120,146);
               }else{
-                ctx.font=(48+(f%2)*8)+'px sans-serif';ctx.textAlign='center';ctx.fillText('🌙',120,105);
-                ctx.font='bold 22px sans-serif';ctx.fillStyle='#C4B5FD';ctx.fillText('宝贝晚安好梦 ⭐',120,185);
+                ctx.font='bold '+(42+(f%2)*8)+'px sans-serif';ctx.fillStyle='#FACC15';ctx.fillText('★',120,74);
+                ctx.font='bold 20px sans-serif';ctx.fillStyle='#C4B5FD';ctx.fillText('宝贝晚安好梦',120,148);
               }
-              frames.push(to565(cv));
+              out.push(to565(off));
             }
-            sendRawList(frames,tp==='clock'?500:220,false);
+            sendRawList(out,tp==='clock'?500:220,document.getElementById('lk0').checked,off);
           }
-          function clearCustom(){fetch('/api/cfg?clear=1',{method:'POST'});tip('已恢复灵动眨眼大萌脸！');}
-          function setCfg(s,c){fetch('/api/cfg?skin='+s+'&color='+c,{method:'POST'});tip('✨ 屏幕样式已切换！');}
-          function flipSwap(){fetch('/api/cfg?flip_swap=1',{method:'POST'});tip('已切换色彩校准并刷新！');}
-          function act(a){fetch('/api/servo?act='+a,{method:'POST'});tip('🤖 正在执行动作！');}
-          function pose(){fetch('/api/servo?neck='+ns.value+'&arm='+as.value,{method:'POST'});}
+
+          function flipSwap(){postSafe('/api/cfg?flip_swap=1',null,6000).then(()=>tip('已切换色彩字节序校准')).catch(()=>tip('校准失败'));}
+          function act(a){postSafe('/api/servo?act='+a,null,6000).then(()=>tip('正在执行动作')).catch(()=>tip('指令发送失败'));}
+          function pose(){postSafe('/api/servo?neck='+document.getElementById('ns').value+'&arm='+document.getElementById('as').value,null,6000).catch(()=>{});}
+
+          // 涂鸦画板 (240x192)
           const cv2=document.getElementById('cv2'),cx2=cv2.getContext('2d');
-          function clrPad(){cx2.fillStyle='#0B1020';cx2.fillRect(0,0,240,240);}clrPad();
-          ['#FF6B9E','#FACC15','#4ADE80','#38BDF8','#C084FC','#FB923C','#FFFFFF','#EF4444'].forEach(c=>{
-            const d=document.createElement('div');d.className='chip';d.style.background=c;d.innerHTML='&nbsp;';
-            d.onclick=()=>{pCol=c;};document.getElementById('pal').appendChild(d);
+          function clrPad(){cx2.fillStyle='#0B1020';cx2.fillRect(0,0,STAGE_W,STAGE_H);}clrPad();
+          ['#38BDF8','#FF6B9E','#FACC15','#4ADE80','#C084FC','#FB923C','#FFFFFF','#EF4444'].forEach((c,idx)=>{
+            const d=document.createElement('button');d.className='swatch'+(idx===0?' on':'');d.style.width='28px';d.style.height='28px';d.style.background=c;
+            d.onclick=()=>{pCol=c;document.querySelectorAll('#pal .swatch').forEach(s=>s.classList.remove('on'));d.classList.add('on');};
+            document.getElementById('pal').appendChild(d);
           });
-          function pt2(e){const r=cv2.getBoundingClientRect(),t=e.touches?e.touches[0]:e;return [(t.clientX-r.left)*240/r.width,(t.clientY-r.top)*240/r.height];}
+          function pt2(e){const r=cv2.getBoundingClientRect(),t=e.touches?e.touches[0]:e;return [(t.clientX-r.left)*STAGE_W/r.width,(t.clientY-r.top)*STAGE_H/r.height];}
           cv2.onpointerdown=e=>{drawing=true;[lx,ly]=pt2(e);};
-          cv2.onpointermove=e=>{if(!drawing)return;const [x,y]=pt2(e);cx2.strokeStyle=pCol;cx2.lineWidth=7;cx2.lineCap='round';cx2.beginPath();cx2.moveTo(lx,ly);cx2.lineTo(x,y);cx2.stroke();[lx,ly]=[x,y];};
+          cv2.onpointermove=e=>{if(!drawing)return;const [x,y]=pt2(e);cx2.strokeStyle=pCol;cx2.lineWidth=6;cx2.lineCap='round';cx2.beginPath();cx2.moveTo(lx,ly);cx2.lineTo(x,y);cx2.stroke();[lx,ly]=[x,y];};
           window.onpointerup=()=>{drawing=false;};
+
+          // 系统状态同步
           function showSys(j){
             if(!j)return;
-            if(typeof j.vol==='number'){vs.value=j.vol;vv.innerText=j.vol;}
-            sst.innerText=j.sleep>0?((j.sleep%60===0?(j.sleep/60)+'分钟':j.sleep+'秒')+(j.floor>0?'后微光'+j.floor+'%':'后全黑息屏')):'保持屏幕常亮';
+            if(typeof j.vol==='number'){document.getElementById('vs').value=j.vol;document.getElementById('vv').innerText=j.vol;}
+            const sTxt=j.sleep>0?((j.sleep%60===0?(j.sleep/60)+'分钟':j.sleep+'秒')+(j.floor>0?'微光'+j.floor+'%':'全黑息屏')):'保持常亮';
+            document.getElementById('sst').innerText=sTxt;
+            document.getElementById('deckSummary').innerText='音量 '+j.vol+'% · '+sTxt;
+            document.querySelectorAll('#sleepGrid .act-tile').forEach(b=>{
+              b.classList.toggle('on',parseInt(b.dataset.s,10)===j.sleep && parseInt(b.dataset.f,10)===j.floor);
+            });
+            if(typeof j.has_custom==='number')hasCustom=(j.has_custom===1);
+            if(typeof j.mode==='number'){curMode=j.mode;updateModePills();}
+            if(typeof j.keep_chat==='number')document.getElementById('lk0').checked=(j.keep_chat===1);
+            if(typeof j.color==='number'){
+              const hexMap={3718648:['#38BDF8','晴空青',0],16739230:['#FF6B9E','樱花粉',1],12617980:['#C084FC','星云紫',2],16436245:['#FACC15','暖阳金',3],4906624:['#4ADE80','薄荷绿',4]};
+              if(hexMap[j.color]){
+                eyeCss=hexMap[j.color][0];document.getElementById('eyeName').innerText=hexMap[j.color][1];
+                document.querySelectorAll('#eyeSwatches .swatch').forEach((s,i)=>s.classList.toggle('on',i===hexMap[j.color][2]));
+              }
+            }
           }
           async function loadSys(){try{const r=await fetch('/api/sys');showSys(await r.json());}catch(e){}}
-          async function setVol(v){try{const r=await fetch('/api/sys?vol='+v,{method:'POST'});showSys(await r.json());tip('🔊 音量已调到 '+v);}catch(e){tip('音量设置失败');}}
-          async function setSleep(s,f){try{const r=await fetch('/api/sys?sleep='+s+'&floor='+f,{method:'POST'});showSys(await r.json());tip(s>0?'🌙 息屏设置已保存':'☀️ 已设为屏幕常亮');}catch(e){tip('设置失败');}}
+          async function setVol(v){try{const r=await postSafe('/api/sys?vol='+v,null,6000);showSys(await r.json());tip('音量已设为 '+v+'%');}catch(e){tip('音量设置失败');}}
+          async function setSleep(s,f){try{const r=await postSafe('/api/sys?sleep='+s+'&floor='+f,null,6000);showSys(await r.json());tip(s>0?'息屏策略已保存':'已设为屏幕常亮');}catch(e){tip('设置失败');}}
+
+          // 11~15 号自编动作编排
           let seq=[],poseTimer=null;
           function poseDebounced(){
             clearTimeout(poseTimer);
-            poseTimer=setTimeout(()=>{fetch('/api/servo?neck='+cns.value+'&arm='+cas.value,{method:'POST'});},200);
+            poseTimer=setTimeout(()=>{postSafe('/api/servo?neck='+document.getElementById('cns').value+'&arm='+document.getElementById('cas').value,null,4000).catch(()=>{});},200);
           }
           function addFrame(){
-            if(seq.length>=8){tip('最多只能编排 8 个关键帧哦');return;}
-            seq.push([parseInt(cns.value),parseInt(cas.value),parseInt(cms.value)]);
-            renderSeq();tip('已添加第 '+seq.length+' 帧');
+            if(seq.length>=8){tip('最多可编排 8 个关键帧');return;}
+            seq.push([parseInt(document.getElementById('cns').value,10),parseInt(document.getElementById('cas').value,10),parseInt(document.getElementById('cms').value,10)]);
+            renderSeq();tip('已记录第 '+seq.length+' 帧');
           }
-          function clearSeq(){seq=[];renderSeq();tip('已清空，可重新编排');}
+          function clearSeq(){seq=[];renderSeq();tip('已清空关键帧');}
           function renderSeq(){
             document.getElementById('frameList').innerHTML=seq.length?
-              seq.map((s,i)=>((i+1)+'. 颈'+s[0]+'° / 臂'+s[1]+'° / '+s[2]+'ms')).join('<br>'):'（暂无关键帧）';
+              seq.map((s,i)=>((i+1)+'. 颈'+s[0]+'° / 臂'+s[1]+'° / '+s[2]+'ms')).join('<br>'):'暂无关键帧（最多 8 步）';
           }
           function seqText(){return document.getElementById('seqName').value+'|'+seq.map(s=>s.join(',')).join(';');}
           async function previewSeq(){
             if(!seq.length){tip('请先添加关键帧');return;}
-            try{const r=await fetch('/api/seq_preview',{method:'POST',body:seqText()});tip(await r.text());}
-            catch(e){tip('试播请求失败');}
+            try{const r=await postSafe('/api/seq_preview',seqText(),8000);tip(await r.text());}catch(e){tip('试播请求失败');}
           }
           async function saveSeq(){
             if(!seq.length){tip('请先添加关键帧');return;}
             const slot=document.getElementById('slotSel').value;
-            try{const r=await fetch('/api/seq_save?slot='+slot,{method:'POST',body:seqText()});tip(await r.text());loadSlots();}
-            catch(e){tip('保存失败');}
+            try{const r=await postSafe('/api/seq_save?slot='+slot,seqText(),8000);tip(await r.text());loadSlots();}catch(e){tip('保存失败');}
           }
-          function playSlot(s){fetch('/api/servo?slot='+s,{method:'POST'});tip('▶️ 正在播放 '+s+' 号自编动作');}
+          function playSlot(s,hasData){
+            if(!hasData){document.getElementById('slotSel').value=String(s);document.getElementById('seqDrawer').open=true;tip(s+'号槽为空，已在下方展开录制面板');return;}
+            postSafe('/api/servo?slot='+s,null,6000).then(()=>tip('正在播放 '+s+' 号动作')).catch(()=>tip('播放失败'));
+          }
           async function loadSlots(){
             try{
               const r=await fetch('/api/seq_list');const names={};
               (await r.text()).split('|').forEach(p=>{const i=p.indexOf('=');if(i>0)names[p.slice(0,i)]=p.slice(i+1);});
               const box=document.getElementById('slotBtns');box.innerHTML='';
               for(let s=11;s<=15;s++){
-                const d=document.createElement('div');d.className='chip';
-                d.onclick=()=>playSlot(s);
-                d.innerText=s+'号'+(names[String(s)]?'·'+names[String(s)]:'·空');
-                box.appendChild(d);
+                const nm=names[String(s)]||'';
+                const b=document.createElement('button');b.className='act-tile';
+                b.onclick=()=>playSlot(s,!!nm);
+                b.innerHTML='<span>'+s+' · '+(nm||'空槽位')+'</span><span class="act-tag">'+(nm?'播放':'录制')+'</span>';
+                box.appendChild(b);
               }
             }catch(e){}
           }
-          function otaMsg(t,c){const e=document.getElementById('otaMsg');e.innerText=t;e.style.color=c||'#0F172A';}
-          function doOta(){
+
+          // 智能双格式无线 OTA：同时支持 app-only.bin 与 merged-binary.bin 自动切片提取主程序镜像
+          let preparedOtaBlob=null;
+          function otaMsg(t,c){const e=document.getElementById('otaMsg');e.innerText=t;e.style.color=c||'var(--muted)';}
+          function u32le(u,o){return (u[o]|(u[o+1]<<8)|(u[o+2]<<16)|(u[o+3]<<24))>>>0;}
+
+          async function calcEspAppLength(file,baseOffset){
+            const hdr=new Uint8Array(await file.slice(baseOffset,baseOffset+24).arrayBuffer());
+            if(hdr.length<24||hdr[0]!==0xE9)throw new Error('未检测到有效的乐鑫应用镜像头(0xE9)');
+            const segCnt=hdr[1],hashAppended=hdr[23];
+            if(segCnt===0||segCnt>16)throw new Error('固件段数量异常');
+            let pos=24;
+            for(let i=0;i<segCnt;i++){
+              const sh=new Uint8Array(await file.slice(baseOffset+pos,baseOffset+pos+8).arrayBuffer());
+              if(sh.length<8)throw new Error('固件段头不完整');
+              const len=u32le(sh,4);
+              pos+=8+len;
+              if(baseOffset+pos>file.size)throw new Error('固件文件不完整');
+            }
+            pos=(pos+16)&~15;
+            if(hashAppended===1)pos+=32;
+            if(baseOffset+pos>file.size)throw new Error('固件校验尾不完整');
+            return pos;
+          }
+
+          async function prepareOtaBlob(file){
+            if(!file)return null;
+            if(file.size>=0x30000){
+              const pt=new Uint8Array(await file.slice(0x8000,0x8400).arrayBuffer());
+              if(pt.length>=32 && pt[0]===0xAA && pt[1]===0x50){
+                let appOff=0x20000;
+                for(let off=0;off+32<=pt.length;off+=32){
+                  if(pt[off]!==0xAA||pt[off+1]!==0x50)break;
+                  if(pt[off+2]===0x00){appOff=u32le(pt,off+4);break;}
+                }
+                const appLen=await calcEspAppLength(file,appOff);
+                return {blob:file.slice(appOff,appOff+appLen),desc:'合并底包已自动提取主程序 ('+(appLen/1048576).toFixed(2)+' MB)'};
+              }
+            }
+            const appLen=await calcEspAppLength(file,0);
+            return {blob:file.slice(0,appLen),desc:'独立主程序包就绪 ('+(appLen/1048576).toFixed(2)+' MB)'};
+          }
+
+          async function onOtaFile(f){
+            preparedOtaBlob=null;
+            if(!f)return;
+            document.getElementById('otaFileName').innerText=f.name;
+            try{
+              const res=await prepareOtaBlob(f);
+              preparedOtaBlob=res.blob;
+              otaMsg(res.desc,'var(--ok)');
+            }catch(e){
+              otaMsg('文件校验未通过：'+(e.message||'格式错误'),'var(--err)');
+            }
+          }
+
+          async function doOta(){
             const f=document.getElementById('fota').files[0];
-            if(!f){otaMsg('请先选择独立主程序升级包 .bin','#DC2626');return;}
-            if(f.size>12*1024*1024){otaMsg('⚠️ 所选文件 '+Math.round(f.size/1048576)+'MB，疑似十几MB的合并底包；请选择独立主程序包','#DC2626');return;}
-            otaMsg('正在上传并写入闪存，请勿断电…','#0F172A');
+            if(!f){otaMsg('请先点击上方框选择固件 .bin 文件','var(--err)');return;}
+            if(!preparedOtaBlob){await onOtaFile(f);if(!preparedOtaBlob)return;}
+            otaMsg('正在无线上传并写入闪存，请勿断电…','var(--ink)');
             const xhr=new XMLHttpRequest();
             xhr.open('POST','/api/ota',true);
             xhr.setRequestHeader('Content-Type','application/octet-stream');
             xhr.upload.onprogress=e=>{
               if(e.lengthComputable){const p=Math.round(e.loaded*100/e.total);document.getElementById('otaBar').style.width=p+'%';document.getElementById('otaPct').innerText=p;}
             };
-            xhr.onload=()=>{otaMsg(xhr.responseText||('升级结束('+xhr.status+')'),xhr.status===200?'#059669':'#DC2626');};
-            xhr.onerror=()=>{otaMsg('网络中断，升级未完成','#DC2626');};
-            xhr.send(f);
+            xhr.onload=()=>{otaMsg(xhr.responseText||('升级结束('+xhr.status+')'),xhr.status===200?'var(--ok)':'var(--err)');};
+            xhr.onerror=()=>{otaMsg('网络中断，升级未完成','var(--err)');};
+            xhr.send(preparedOtaBlob);
           }
+
+          // 照片编辑区初始提示与顶部 80%/20% 屏幕实时模拟器
+          (function initPhotoCanvas(){
+            const cv=document.getElementById('cv0'),ctx=cv.getContext('2d');
+            ctx.fillStyle='#0F172A';ctx.fillRect(0,0,STAGE_W,STAGE_H);
+            ctx.fillStyle='#94A3B8';ctx.font='600 15px sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';
+            ctx.fillText('选择手机照片或 GIF 动图预览',120,96);
+          })();
+
+          function tickSim(){
+            const cv=document.getElementById('simStage'),ctx=cv.getContext('2d'),t=performance.now();
+            if(curMode===2 && hasCustom){
+              ctx.drawImage(simCustomCv,0,0,STAGE_W,STAGE_H);
+            }else if(curMode===1){
+              ctx.fillStyle='#0B1020';ctx.fillRect(0,0,STAGE_W,STAGE_H);
+              const cols=['#FF6B9E','#FB923C','#FACC15','#4ADE80','#2DD4BF','#38BDF8','#818CF8','#C084FC','#F472B6','#34D399','#FBBF24'];
+              for(let i=0;i<11;i++){
+                const w=((t/45+i*2.2)%20),tri=w<10?w:20-w,h=14+tri*4.2;
+                ctx.fillStyle=cols[i];ctx.beginPath();ctx.roundRect(22+i*18,156-h,12,h,6);ctx.fill();
+              }
+            }else{
+              ctx.fillStyle='#0B1020';ctx.fillRect(0,0,STAGE_W,STAGE_H);
+              const blink=(t%3400)<140,eh=blink?8:72,ey=blink?60:28,lx2=Math.round(Math.sin(t/1200)*6);
+              ctx.fillStyle=eyeCss;ctx.beginPath();
+              ctx.roundRect(34+lx2,ey,64,eh,blink?4:24);ctx.roundRect(142+lx2,ey,64,eh,blink?4:24);ctx.fill();
+              if(!blink){
+                ctx.fillStyle='#FFF';ctx.beginPath();
+                ctx.arc(52+lx2,ey+18,8,0,Math.PI*2);ctx.arc(160+lx2,ey+18,8,0,Math.PI*2);ctx.fill();
+              }
+              ctx.fillStyle='rgba(255,107,158,.55)';ctx.beginPath();
+              ctx.roundRect(16,108,32,13,7);ctx.roundRect(192,108,32,13,7);ctx.fill();
+              ctx.fillStyle='#FF85A2';ctx.beginPath();ctx.roundRect(104,124,32,9,5);ctx.fill();
+            }
+            ctx.fillStyle='#162033';ctx.fillRect(0,192,240,48);
+            ctx.fillStyle='rgba(148,163,184,.3)';ctx.fillRect(0,192,240,1);
+            ctx.fillStyle='#94A3B8';ctx.font='600 14px sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';
+            ctx.fillText('20% 独立语音字幕坞',120,216,224);
+            requestAnimationFrame(tickSim);
+          }
+
           drawCard();
           loadSys();
           loadSlots();
           renderSeq();
-          </script></body></html>)HTML";
+          requestAnimationFrame(tickSim);
+          </script>
+          </body>
+          </html>)HTML";
 
               static void ApplyByteOrder(uint8_t* buf, bool swap_bytes) {
                   if (!swap_bytes || !buf) return;
@@ -1499,6 +1808,7 @@ jobs:
                       if (idx == 0) {
                           std::memcpy(self->front_buf_, dst, kFrameBytes);
                           self->has_custom_media_ = true;
+                          self->chat_skin_ = 2; // 投送图片/动图/海报/涂鸦后自动切至自定画面模式
                           self->frame_dirty_ = true;
                           self->last_frame_step_us_ = esp_timer_get_time();
                       }
@@ -1516,16 +1826,26 @@ jobs:
                       if (xSemaphoreTake(self->mutex_, pdMS_TO_TICKS(100)) == pdPASS) {
                           if (httpd_query_key_value(q, "clear", v, sizeof(v)) == ESP_OK) {
                               self->has_custom_media_ = false;
-                              self->lock_custom_in_chat_ = false;
                               self->chat_skin_ = 0;
                           }
                           if (httpd_query_key_value(q, "skin", v, sizeof(v)) == ESP_OK) {
                               int sk = std::atoi(v);
-                              if (sk >= 0) self->chat_skin_ = sk;
+                              if (sk == 0 || sk == 1) {
+                                  self->chat_skin_ = sk; // 切回灵动萌脸(0)或彩虹声波(1)立即生效
+                              } else if (sk == 2 && self->has_custom_media_ && self->custom_frame_count_ > 0) {
+                                  self->chat_skin_ = 2;
+                                  self->frame_dirty_ = true;
+                              }
                           }
                           if (httpd_query_key_value(q, "color", v, sizeof(v)) == ESP_OK) {
                               long c = std::strtol(v, nullptr, 0);
-                              if (c > 0) self->eye_hex_ = static_cast<uint32_t>(c);
+                              if (c > 0) {
+                                  self->eye_hex_ = static_cast<uint32_t>(c);
+                                  self->chat_skin_ = 0;
+                              }
+                          }
+                          if (httpd_query_key_value(q, "keep_chat", v, sizeof(v)) == ESP_OK) {
+                              self->lock_custom_in_chat_ = (std::atoi(v) != 0);
                           }
                           if (httpd_query_key_value(q, "flip_swap", v, sizeof(v)) == ESP_OK) {
                               self->swap_rgb_bytes_ = !self->swap_rgb_bytes_;
@@ -1576,8 +1896,19 @@ jobs:
                   if (codec) vol = codec->output_volume();
                   int sleep_sec = self ? self->sleep_sec_.load() : 0;
                   int floor_lv = self ? self->sleep_floor_level_.load() : 0;
-                  char buf[96];
-                  std::snprintf(buf, sizeof(buf), "{\"vol\":%d,\"sleep\":%d,\"floor\":%d}", vol, sleep_sec, floor_lv);
+                  int mode = 0, has_custom = 0, keep_chat = 1;
+                  uint32_t color = 0x38BDF8;
+                  if (self && xSemaphoreTake(self->mutex_, pdMS_TO_TICKS(50)) == pdPASS) {
+                      has_custom = (self->has_custom_media_ && self->custom_frame_count_ > 0) ? 1 : 0;
+                      mode = (self->chat_skin_ == 2 && has_custom) ? 2 : (self->chat_skin_ == 1 ? 1 : 0);
+                      color = self->eye_hex_;
+                      keep_chat = self->lock_custom_in_chat_ ? 1 : 0;
+                      xSemaphoreGive(self->mutex_);
+                  }
+                  char buf[192];
+                  std::snprintf(buf, sizeof(buf),
+                                "{\"vol\":%d,\"sleep\":%d,\"floor\":%d,\"mode\":%d,\"color\":%u,\"has_custom\":%d,\"keep_chat\":%d}",
+                                vol, sleep_sec, floor_lv, mode, static_cast<unsigned>(color), has_custom, keep_chat);
                   httpd_resp_set_type(req, "application/json");
                   return httpd_resp_send(req, buf, HTTPD_RESP_USE_STRLEN);
               }
@@ -1856,8 +2187,8 @@ jobs:
                       "通过语音改变机器人屏幕大眼睛颜色或切换音乐声波动画。style可选: eyes(灵动大眼睛), spectrum(炫彩彩虹声波); "
                       "color可选: cyan(天青色), pink(樱花粉), purple(星空紫), gold(暖阳金), green(薄荷绿)。",
                       PropertyList({
-                          Property("style", kPropertyTypeString),
-                          Property("color", kPropertyTypeString)
+                          Property("style", kPropertyTypeString, std::string("eyes")),
+                          Property("color", kPropertyTypeString, std::string(""))
                       }),
                       [this](const PropertyList& props) -> ReturnValue {
                           std::string st = props["style"].value<std::string>();
